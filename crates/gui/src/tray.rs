@@ -5,7 +5,10 @@
 use gpui_kit::{App, Global};
 use qbittorrent::{Torrent, TorrentState};
 
-use crate::{format::format_rate, prefs::Prefs};
+use crate::{
+    format::{format_eta, format_rate},
+    prefs::Prefs,
+};
 
 /// Whether the tray icon is wanted, and the icon itself while it's showing.
 #[derive(Default)]
@@ -158,7 +161,7 @@ impl Row {
     }
 }
 
-/// The dropdown's lines: each torrent downloading with its progress, then each uploading.
+/// The dropdown's lines: each torrent downloading with its progress and ETA, then each uploading.
 fn rows(torrents: &[Torrent]) -> Vec<Row> {
     let sorted = |keep: fn(&Torrent) -> bool| {
         let mut kept: Vec<&Torrent> = torrents.iter().filter(|torrent| keep(torrent)).collect();
@@ -174,12 +177,13 @@ fn rows(torrents: &[Torrent]) -> Vec<Row> {
         rows.extend(downloads.into_iter().map(|torrent| Row::Torrent {
             hash: torrent.hash.clone(),
             text: format!(
-                "{} {:.0}%  {} — ↓ {}",
+                "{} {:.0}%  {} — ↓ {} · {} left",
                 progress_bar(torrent.progress),
                 // Floored, so it only says 100% once it's done.
                 (torrent.progress * 100.0).floor(),
                 short_name(&torrent.name),
-                format_rate(torrent.dlspeed)
+                format_rate(torrent.dlspeed),
+                format_eta(torrent.eta)
             ),
         }));
     }
