@@ -5,7 +5,7 @@
 use gpui_kit::{App, Global};
 use qbittorrent::{Torrent, TorrentState};
 
-use crate::prefs::Prefs;
+use crate::{format::format_rate, prefs::Prefs};
 
 /// Whether the tray icon is wanted, and the icon itself while it's showing.
 #[derive(Default)]
@@ -61,6 +61,7 @@ impl Tray {
             }
             if let Some(icon) = &mut tray.icon {
                 icon.set_title(&title(&Counts::of(torrents)));
+                icon.set_rows(&rows(torrents));
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -125,14 +126,108 @@ fn title(counts: &Counts) -> String {
     }
 }
 
+/// Longest torrent name shown in the dropdown before it's cut short.
+const MAX_NAME_CHARS: usize = 40;
+
+/// How many blocks wide a progress bar in the dropdown is.
+const BAR_WIDTH: u8 = 10;
+
+/// A line in the tray icon's dropdown.
+#[derive(Debug, PartialEq, Eq)]
+enum Row {
+    /// A section's name, e.g. "Downloading".
+    Heading(&'static str),
+    /// A torrent, by hash, and what it's doing.
+    Torrent { hash: String, text: String },
+    /// A line between sections.
+    Separator,
+}
+
+impl Row {
+    /// What identifies this row between refreshes, so only its text needs changing.
+    fn key(&self) -> &str {
+        match self {
+            Self::Heading(heading) => heading,
+            Self::Torrent { hash, .. } => hash,
+            Self::Separator => "",
+        }
+    }
+}
+
+/// The dropdown's lines: each torrent downloading with its progress, then each uploading.
+fn rows(torrents: &[Torrent]) -> Vec<Row> {
+    let sorted = |keep: fn(&Torrent) -> bool| {
+        let mut kept: Vec<&Torrent> = torrents.iter().filter(|torrent| keep(torrent)).collect();
+        kept.sort_by_cached_key(|torrent| torrent.name.to_lowercase());
+        kept
+    };
+    let downloads = sorted(is_download);
+    let uploads = sorted(is_upload);
+
+    let mut rows = Vec::new();
+    if !downloads.is_empty() {
+        rows.push(Row::Heading("Downloading"));
+        rows.extend(downloads.into_iter().map(|torrent| Row::Torrent {
+            hash: torrent.hash.clone(),
+            text: format!(
+                "{} {:.0}%  {} — ↓ {}",
+                progress_bar(torrent.progress),
+                // Floored, so it only says 100% once it's done.
+                (torrent.progress * 100.0).floor(),
+                short_name(&torrent.name),
+                format_rate(torrent.dlspeed)
+            ),
+        }));
+    }
+    if !uploads.is_empty() {
+        if !rows.is_empty() {
+            rows.push(Row::Separator);
+        }
+        rows.push(Row::Heading("Uploading"));
+        rows.extend(uploads.into_iter().map(|torrent| Row::Torrent {
+            hash: torrent.hash.clone(),
+            text: format!("{} — ↑ {}", short_name(&torrent.name), format_rate(torrent.upspeed)),
+        }));
+    }
+    if rows.is_empty() {
+        rows.push(Row::Heading("Nothing downloading or uploading"));
+    }
+    rows
+}
+
+/// `progress` (`0.0` to `1.0`) drawn in blocks, e.g. `▰▰▰▱▱▱▱▱▱▱`.
+fn progress_bar(progress: f64) -> String {
+    let filled = progress * f64::from(BAR_WIDTH);
+    (0..BAR_WIDTH)
+        .map(|block| if f64::from(block) + 0.5 < filled { '▰' } else { '▱' })
+        .collect()
+}
+
+/// `name`, cut short with `…` if it's longer than [`MAX_NAME_CHARS`].
+fn short_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let mut short: String = chars.by_ref().take(MAX_NAME_CHARS).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
 #[cfg(target_os = "macos")]
 mod icon {
-    use tray_icon::{TrayIcon, TrayIconBuilder};
+    use tray_icon::{
+        TrayIcon, TrayIconBuilder,
+        menu::{Menu, MenuItem, PredefinedMenuItem},
+    };
+
+    use super::Row;
 
     /// The menu bar item, removed when dropped.
     pub struct Icon {
         tray: TrayIcon,
         title: String,
+        /// The dropdown's rows by key, with the item showing each.
+        rows: Vec<(String, Option<MenuItem>)>,
     }
 
     impl Icon {
@@ -142,6 +237,7 @@ mod icon {
                 Ok(tray) => Some(Self {
                     tray,
                     title: String::new(),
+                    rows: Vec::new(),
                 }),
                 Err(err) => {
                     eprintln!("Couldn't add the menu bar icon: {err}");
@@ -157,26 +253,102 @@ mod icon {
                 title.clone_into(&mut self.title);
             }
         }
+
+        /// Show `rows` in the dropdown.
+        ///
+        /// While the same rows are shown (e.g. only progress changed), their text is
+        /// updated in place, so an open dropdown keeps up instead of being replaced.
+        pub fn set_rows(&mut self, rows: &[Row]) {
+            let same =
+                self.rows.len() == rows.len() && self.rows.iter().zip(rows).all(|((key, _), row)| key == row.key());
+            if same {
+                for ((_, item), row) in self.rows.iter().zip(rows) {
+                    if let (Some(item), Row::Torrent { text, .. }) = (item, row)
+                        && item.text() != *text
+                    {
+                        item.set_text(text);
+                    }
+                }
+                return;
+            }
+
+            let menu = Menu::new();
+            let mut shown = Vec::with_capacity(rows.len());
+            for row in rows {
+                let (appended, item) = match row {
+                    Row::Heading(heading) => {
+                        let item = MenuItem::new(heading, false, None);
+                        (menu.append(&item), None)
+                    }
+                    // Enabled, so the text isn't greyed out; clicking one does nothing.
+                    Row::Torrent { text, .. } => {
+                        let item = MenuItem::new(text, true, None);
+                        (menu.append(&item), Some(item))
+                    }
+                    Row::Separator => (menu.append(&PredefinedMenuItem::separator()), None),
+                };
+                if let Err(err) = appended {
+                    eprintln!("Couldn't add to the menu bar icon's dropdown: {err}");
+                }
+                shown.push((row.key().to_owned(), item));
+            }
+            self.tray.set_menu(Some(Box::new(menu)));
+            self.rows = shown;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Counts, title};
+    use super::{Counts, MAX_NAME_CHARS, progress_bar, short_name, title};
 
     #[test]
     fn shows_both_directions() {
-        assert_eq!(title(&Counts { downloads: 2, uploads: 5 }), "↓2 ↑5");
+        assert_eq!(
+            title(&Counts {
+                downloads: 2,
+                uploads: 5
+            }),
+            "↓2 ↑5"
+        );
     }
 
     #[test]
     fn hides_a_direction_with_nothing_in_it() {
-        assert_eq!(title(&Counts { downloads: 3, uploads: 0 }), "↓3");
-        assert_eq!(title(&Counts { downloads: 0, uploads: 1 }), "↑1");
+        assert_eq!(
+            title(&Counts {
+                downloads: 3,
+                uploads: 0
+            }),
+            "↓3"
+        );
+        assert_eq!(
+            title(&Counts {
+                downloads: 0,
+                uploads: 1
+            }),
+            "↑1"
+        );
     }
 
     #[test]
     fn shows_just_the_arrows_when_idle() {
         assert_eq!(title(&Counts::default()), "⇅");
+    }
+
+    #[test]
+    fn draws_progress_in_blocks() {
+        assert_eq!(progress_bar(0.0), "▱▱▱▱▱▱▱▱▱▱");
+        assert_eq!(progress_bar(0.34), "▰▰▰▱▱▱▱▱▱▱");
+        assert_eq!(progress_bar(1.0), "▰▰▰▰▰▰▰▰▰▰");
+    }
+
+    #[test]
+    fn cuts_long_names_short() {
+        assert_eq!(short_name("Ubuntu"), "Ubuntu");
+        let long = "é".repeat(MAX_NAME_CHARS + 5);
+        let short = short_name(&long);
+        assert_eq!(short.chars().count(), MAX_NAME_CHARS + 1);
+        assert!(short.ends_with('…'));
     }
 }
