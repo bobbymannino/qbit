@@ -53,6 +53,8 @@ impl Tray {
         if !Self::is_enabled(cx) {
             return;
         }
+        let title = title(&Counts::of(torrents));
+        let rows = rows(torrents);
         #[cfg(target_os = "macos")]
         {
             let tray = cx.default_global::<Self>();
@@ -60,12 +62,12 @@ impl Tray {
                 tray.icon = icon::Icon::new();
             }
             if let Some(icon) = &mut tray.icon {
-                icon.set_title(&title(&Counts::of(torrents)));
-                icon.set_rows(&rows(torrents));
+                icon.set_title(&title);
+                icon.set_rows(&rows);
             }
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = torrents;
+        let _ = (title, rows);
     }
 
     /// Remove the tray icon until there are torrents to count again, e.g. after logging out.
@@ -133,6 +135,8 @@ const MAX_NAME_CHARS: usize = 40;
 const BAR_WIDTH: u8 = 10;
 
 /// A line in the tray icon's dropdown.
+// Only drawn on macOS, the one platform with a tray icon.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum Row {
     /// A section's name, e.g. "Downloading".
