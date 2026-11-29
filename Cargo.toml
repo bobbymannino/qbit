@@ -9,7 +9,7 @@ edition = "2024"
 [workspace.dependencies]
 dirs = "7"
 flate2 = "1.1"
-gpui-kit = "0.10.0"
+gpui-kit = "0.11.0"
 keyring = "4.2"
 reqwest = { version = "0.13", features = ["json", "form", "cookies"] }
 serde = { version = "1", features = ["derive"] }
@@ -18,10 +18,10 @@ serde_json = "1"
 sha2 = "0.11"
 tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread"] }
-tray-icon = "0.26"
+tray-icon = "0.27"
 wiremock = "0.6"
 # Only for unpacking Windows updates, which are deflate-compressed.
-zip = { version = "9.8", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 gui = { path = "crates/gui" }
 qbittorrent = { path = "crates/qbittorrent" }
 

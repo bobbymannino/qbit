@@ -225,7 +225,7 @@ impl OpenableWindow for LoginWindow {
                 title: Some(format!("{APP_TITLE} — Log in").into()),
                 ..Default::default()
             }),
-            window_bounds: Some(WindowBounds::centered(Size::new(px(400.0), px(460.0)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, Size::new(px(400.0), px(460.0)), cx)),
             is_resizable: false,
             ..Default::default()
         }

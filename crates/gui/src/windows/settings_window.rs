@@ -100,7 +100,7 @@ impl OpenableWindow for SettingsWindow {
                 title: Some(format!("{APP_TITLE} — Settings").into()),
                 ..Default::default()
             }),
-            window_bounds: Some(WindowBounds::centered(Size::new(px(480.0), px(480.0)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, Size::new(px(480.0), px(480.0)), cx)),
             is_resizable: false,
             ..Default::default()
         }
