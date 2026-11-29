@@ -1,6 +1,6 @@
 use gpui_kit::{application, component::init};
 
-use crate::{assets::AppAssets, runtime::Tokio, update::Updater, windows::SettingsWindow};
+use crate::{assets::AppAssets, runtime::Tokio, tray::Tray, update::Updater, windows::SettingsWindow};
 
 mod add_magnet;
 mod assets;
@@ -18,6 +18,7 @@ mod startup;
 mod test_support;
 mod theme;
 mod torrent_table;
+mod tray;
 mod update;
 mod windows;
 
@@ -26,6 +27,7 @@ pub fn run() {
     application().with_assets(AppAssets).run(|cx| {
         init(cx);
         hotkeys::init(cx);
+        Tray::init(cx);
 
         if let Err(err) = Tokio::init(cx) {
             eprintln!("Failed to start the async runtime: {err}");
