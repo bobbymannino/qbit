@@ -2,24 +2,51 @@
 //!
 //! Only on macOS: the other platforms' trays need an event loop gpui doesn't run.
 
-use gpui_kit::{App, Global};
-use qbittorrent::{Torrent, TorrentState};
+use std::time::Duration;
+
+use gpui_kit::{App, AsyncApp, Global, Task};
+use qbittorrent::{Client, Error, Torrent, TorrentState};
 
 use crate::{
+    credentials::Credentials,
     format::{format_eta, format_rate},
     prefs::Prefs,
+    runtime::Tokio,
+    session::login,
+    windows::{LoginWindow, MainWindow, Session},
 };
+
+/// How often the torrents are fetched for the tray icon while the main window is closed.
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long to wait before logging in again after a failed login, so a bad password
+/// can't hammer the server into banning this IP.
+const LOGIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Whether the tray icon is wanted, and the icon itself while it's showing.
 #[derive(Default)]
 pub struct Tray {
     enabled: bool,
+    /// Keeps the icon up to date while the main window is closed.
+    watch: Option<Watch>,
     /// Shown once there are torrents to count; gone while logged out or turned off.
     #[cfg(target_os = "macos")]
     icon: Option<icon::Icon>,
+    /// Handles clicks on the dropdown's "Open" and "Quit".
+    #[cfg(target_os = "macos")]
+    _menu_events: Option<Task<()>>,
 }
 
 impl Global for Tray {}
+
+/// Fetching the torrents for the tray icon in place of the closed main window.
+struct Watch {
+    credentials: Credentials,
+    /// Logged in, once it is; handed to the main window when it opens again.
+    client: Option<Client>,
+    /// Stopped when dropped.
+    _task: Task<()>,
+}
 
 impl Tray {
     /// Whether this platform has a tray icon to turn on.
@@ -29,14 +56,22 @@ impl Tray {
     pub fn init(cx: &mut App) {
         cx.set_global(Self {
             enabled: Self::SUPPORTED && Prefs::load().tray_icon,
+            watch: None,
             #[cfg(target_os = "macos")]
             icon: None,
+            #[cfg(target_os = "macos")]
+            _menu_events: Some(icon::handle_menu_events(cx)),
         });
     }
 
     /// Whether the tray icon is turned on.
     pub fn is_enabled(cx: &App) -> bool {
         cx.try_global::<Self>().is_some_and(|tray| tray.enabled)
+    }
+
+    /// Whether the tray icon is what's keeping the app running, with the main window closed.
+    pub fn is_watching(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|tray| tray.watch.is_some())
     }
 
     /// Turn the tray icon on or off, and remember that for next launch.
@@ -47,6 +82,7 @@ impl Tray {
         let tray = cx.default_global::<Self>();
         tray.enabled = enabled;
         if !enabled {
+            tray.watch = None;
             tray.hide();
         }
     }
@@ -76,7 +112,123 @@ impl Tray {
     /// Remove the tray icon until there are torrents to count again, e.g. after logging out.
     pub fn clear(cx: &mut App) {
         if cx.has_global::<Self>() {
-            cx.global_mut::<Self>().hide();
+            let tray = cx.global_mut::<Self>();
+            tray.watch = None;
+            tray.hide();
+        }
+    }
+
+    /// Keep the tray icon counting the torrents of whoever's logged in with `credentials`
+    /// once the main window has closed, if it's turned on, so the app keeps running in
+    /// the menu bar.
+    ///
+    /// Returns whether it did.
+    pub fn keep_watching(credentials: Credentials, cx: &mut App) -> bool {
+        if !Self::is_enabled(cx) {
+            return false;
+        }
+        let Some(runtime) = Tokio::handle(cx) else { return false };
+        let task = cx.spawn({
+            let credentials = credentials.clone();
+            async move |cx| Self::watch(credentials, runtime, &*cx).await
+        });
+        cx.global_mut::<Self>().watch = Some(Watch {
+            credentials,
+            client: None,
+            _task: task,
+        });
+        true
+    }
+
+    /// Fetch the torrents into the tray icon every [`WATCH_INTERVAL`], logging in first,
+    /// until the watch is dropped.
+    #[expect(
+        clippy::future_not_send,
+        reason = "it runs on gpui's foreground executor, not across threads"
+    )]
+    async fn watch(credentials: Credentials, runtime: tokio::runtime::Handle, cx: &AsyncApp) {
+        let mut client: Option<Client> = None;
+        loop {
+            let current = if let Some(current) = &client {
+                current.clone()
+            } else {
+                match runtime.spawn(login(credentials.clone())).await {
+                    Ok(Ok(logged_in)) => {
+                        cx.update(|cx| {
+                            if let Some(watch) = &mut cx.global_mut::<Self>().watch {
+                                watch.client = Some(logged_in.clone());
+                            }
+                        });
+                        client = Some(logged_in.clone());
+                        logged_in
+                    }
+                    Ok(Err(message)) => {
+                        eprintln!("Couldn't log in for the menu bar icon: {message}");
+                        cx.background_executor().timer(LOGIN_RETRY_INTERVAL).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        eprintln!("Login task failed: {err}");
+                        cx.background_executor().timer(LOGIN_RETRY_INTERVAL).await;
+                        continue;
+                    }
+                }
+            };
+
+            match runtime.spawn(async move { current.torrents().await }).await {
+                Ok(Ok(torrents)) => cx.update(|cx| Self::show(&torrents, cx)),
+                // The session expired; log in again next time round.
+                Ok(Err(Error::NotLoggedIn)) => client = None,
+                Ok(Err(err)) => eprintln!("Couldn't refresh the menu bar icon: {err}"),
+                Err(err) => eprintln!("Torrent task failed: {err}"),
+            }
+            cx.background_executor().timer(WATCH_INTERVAL).await;
+        }
+    }
+
+    /// Bring the main window forward, opening it again if the tray icon is all that's left.
+    pub fn open_main_window(cx: &mut App) {
+        cx.activate(true);
+        if let Some(session) = Session::current(cx) {
+            let window = session.window();
+            if let Err(err) = window.update(cx, |_, window, _| window.activate_window()) {
+                eprintln!("Failed to focus the main window: {err}");
+            }
+            return;
+        }
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let Some(watch) = cx.global_mut::<Self>().watch.take() else { return };
+        let Watch {
+            credentials, client, ..
+        } = watch;
+        if let Some(client) = client {
+            Self::open_with(cx, credentials, Ok(client));
+            return;
+        }
+        let Some(runtime) = Tokio::handle(cx) else { return };
+        cx.spawn(async move |cx| {
+            let logged_in = match runtime.spawn(login(credentials.clone())).await {
+                Ok(result) => result,
+                Err(err) => Err(format!("Login task failed: {err}")),
+            };
+            cx.update(|cx| Self::open_with(cx, credentials, logged_in));
+        })
+        .detach();
+    }
+
+    /// Open the main window with `client`, or the login window with why there isn't one.
+    fn open_with(cx: &mut App, credentials: Credentials, client: Result<Client, String>) {
+        let message = match client {
+            Ok(client) => match MainWindow::open(cx, credentials.clone(), client) {
+                Ok(_) => return,
+                Err(err) => format!("Couldn't open the main window: {err}"),
+            },
+            Err(message) => message,
+        };
+        if let Err(err) = LoginWindow::open(cx, Some(credentials), true, Some(message.into())) {
+            eprintln!("Failed to open the login window: {err}");
         }
     }
 
@@ -148,6 +300,35 @@ enum Row {
     Torrent { hash: String, text: String },
     /// A line between sections.
     Separator,
+    /// Something to do from the dropdown.
+    Action(Action),
+}
+
+/// What the dropdown's buttons do, by their menu item IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Open,
+    Quit,
+}
+
+impl Action {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Quit => "quit",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open qBit",
+            Self::Quit => "Quit qBit",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        [Self::Open, Self::Quit].into_iter().find(|action| action.id() == id)
+    }
 }
 
 impl Row {
@@ -157,6 +338,7 @@ impl Row {
             Self::Heading(heading) => heading,
             Self::Torrent { hash, .. } => hash,
             Self::Separator => "",
+            Self::Action(action) => action.id(),
         }
     }
 }
@@ -200,6 +382,7 @@ fn rows(torrents: &[Torrent]) -> Vec<Row> {
     if rows.is_empty() {
         rows.push(Row::Heading("Nothing downloading or uploading"));
     }
+    rows.extend([Row::Separator, Row::Action(Action::Open), Row::Action(Action::Quit)]);
     rows
 }
 
@@ -223,12 +406,37 @@ fn short_name(name: &str) -> String {
 
 #[cfg(target_os = "macos")]
 mod icon {
+    use std::time::Duration;
+
+    use gpui_kit::{App, Task};
     use tray_icon::{
         TrayIcon, TrayIconBuilder,
-        menu::{Menu, MenuItem, PredefinedMenuItem},
+        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
 
-    use super::Row;
+    use super::{Action, Row, Tray};
+
+    /// How often clicks in the dropdown are checked for.
+    const MENU_EVENT_INTERVAL: Duration = Duration::from_millis(100);
+
+    /// Act on clicks in the dropdown for as long as the returned task lives.
+    ///
+    /// They arrive on a channel the menu fills from outside gpui, so it's checked
+    /// for new ones every [`MENU_EVENT_INTERVAL`].
+    pub fn handle_menu_events(cx: &App) -> Task<()> {
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(MENU_EVENT_INTERVAL).await;
+                while let Ok(event) = MenuEvent::receiver().try_recv() {
+                    match Action::from_id(event.id().as_ref()) {
+                        Some(Action::Open) => cx.update(Tray::open_main_window),
+                        Some(Action::Quit) => cx.update(|cx| cx.quit()),
+                        None => {}
+                    }
+                }
+            }
+        })
+    }
 
     /// The menu bar item, removed when dropped.
     pub struct Icon {
@@ -294,6 +502,10 @@ mod icon {
                         (menu.append(&item), Some(item))
                     }
                     Row::Separator => (menu.append(&PredefinedMenuItem::separator()), None),
+                    Row::Action(action) => {
+                        let item = MenuItem::with_id(action.id(), action.label(), true, None);
+                        (menu.append(&item), None)
+                    }
                 };
                 if let Err(err) = appended {
                     eprintln!("Couldn't add to the menu bar icon's dropdown: {err}");
