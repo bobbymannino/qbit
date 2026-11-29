@@ -18,6 +18,10 @@ tar.workspace = true
 tokio.workspace = true
 
 # macOS swaps the whole app bundle instead.
+# The menu bar item; other platforms' trays need an event loop gpui doesn't run.
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon.workspace = true
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 self-replace.workspace = true
 

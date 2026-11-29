@@ -6,6 +6,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        switch::Switch,
     },
     div,
     prelude::*,
@@ -14,13 +15,14 @@ use gpui_kit::{
 
 use crate::{
     consts::{APP_ID, APP_TITLE, APP_VERSION, NEW_ISSUE_URL, RELEASES_URL, REPO_URL},
+    tray::Tray,
     update::{Status, Updater},
     windows::{CurrentSession, OpenableWindow, Session, client_title_bar},
 };
 
 /// The app's settings.
 pub struct SettingsWindow {
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 /// The open settings window, if any, so there's only ever one.
@@ -83,6 +85,8 @@ impl SettingsWindow {
                 cx.observe_global::<CurrentSession>(|_, cx| cx.notify()),
                 // Redraw as an update check or install goes on.
                 cx.observe_global::<Updater>(|_, cx| cx.notify()),
+                // Redraw when the tray icon is turned on or off.
+                cx.observe_global::<Tray>(|_, cx| cx.notify()),
             ],
         }
     }
@@ -212,6 +216,40 @@ impl SettingsWindow {
 }
 
 impl SettingsWindow {
+    /// A switch for the menu bar icon; `None` where there's no tray to put it in.
+    fn render_tray(cx: &App) -> Option<impl IntoElement> {
+        if !Tray::SUPPORTED {
+            return None;
+        }
+        let theme = cx.theme();
+
+        Some(
+            h_flex()
+                .justify_between()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().text_sm().font_medium().child("Menu bar icon"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Show how many torrents are downloading and uploading."),
+                        ),
+                )
+                .child(
+                    Switch::new("tray-icon")
+                        .accessibility_label("Menu bar icon")
+                        .checked(Tray::is_enabled(cx))
+                        .on_change(|checked, _, cx| Tray::set_enabled(*checked, cx)),
+                ),
+        )
+    }
+}
+
+impl SettingsWindow {
     /// Links to open a bug report, feature request or test request on GitHub.
     fn render_feedback(cx: &App) -> impl IntoElement {
         let theme = cx.theme();
@@ -267,6 +305,7 @@ impl Render for SettingsWindow {
                     .gap_6()
                     .child(div().child("Settings").font_bold().text_2xl())
                     .child(Self::render_updates(cx))
+                    .children(Self::render_tray(cx))
                     .children(Self::render_account(cx))
                     .child(Self::render_feedback(cx)),
             )

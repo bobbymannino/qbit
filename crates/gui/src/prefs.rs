@@ -22,6 +22,8 @@ pub struct Prefs {
     pub column_order: Vec<String>,
     /// The torrent table's column widths in pixels, by key, for columns the user resized.
     pub column_widths: BTreeMap<String, f32>,
+    /// Whether the menu bar shows how many torrents are downloading and uploading.
+    pub tray_icon: bool,
 }
 
 impl Prefs {

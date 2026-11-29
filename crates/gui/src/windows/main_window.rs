@@ -35,6 +35,7 @@ use crate::{
     session::login,
     speed_limits::{Direction, Limits, Sent, SpeedLimits},
     torrent_table::{Filter, TorrentTable},
+    tray::Tray,
     update::Updater,
     windows::{LoginWindow, OpenableWindow, SettingsWindow, client_title_bar},
 };
@@ -74,6 +75,11 @@ impl Session {
         cx.try_global::<CurrentSession>().and_then(|current| current.0.as_ref())
     }
 
+    /// The main window showing this session's torrents.
+    pub const fn window(&self) -> AnyWindowHandle {
+        self.window
+    }
+
     /// Forget the saved login, close the main window and go back to the login window,
     /// keeping the host and username filled in.
     pub fn log_out(cx: &mut App) {
@@ -87,6 +93,9 @@ impl Session {
         if let Err(err) = Credentials::clear() {
             eprintln!("{err}");
         }
+        // Forgotten now, so closing the main window below doesn't hand it to the tray icon.
+        cx.set_global(CurrentSession(None));
+        Tray::clear(cx);
         // Open the login window before closing the main one, so the app doesn't quit
         // for having no windows left.
         if let Err(err) = LoginWindow::open(cx, Some(prefill), false, None) {
@@ -345,6 +354,7 @@ impl MainWindow {
         transfer: Option<TransferInfo>,
     ) -> bool {
         this.update(cx, |this, cx| {
+            Tray::show(&torrents, cx);
             this.table.update(cx, |table, cx| {
                 Self::update_rows(table, cx, |rows| rows.set_torrents(torrents));
             });
