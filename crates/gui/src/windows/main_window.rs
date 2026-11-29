@@ -35,6 +35,7 @@ use crate::{
     session::login,
     speed_limits::{Direction, Limits, Sent, SpeedLimits},
     torrent_table::{Filter, TorrentTable},
+    tray::Tray,
     update::Updater,
     windows::{LoginWindow, OpenableWindow, SettingsWindow, client_title_bar},
 };
@@ -212,6 +213,8 @@ impl MainWindow {
         subscriptions.push(cx.on_release(move |_, cx| {
             if Session::current(cx).is_some_and(|session| session.window == handle) {
                 cx.set_global(CurrentSession(None));
+                // Nothing left to count once logged out.
+                Tray::clear(cx);
             }
         }));
         cx.set_global(CurrentSession(Some(Session {
@@ -345,6 +348,7 @@ impl MainWindow {
         transfer: Option<TransferInfo>,
     ) -> bool {
         this.update(cx, |this, cx| {
+            Tray::show(&torrents, cx);
             this.table.update(cx, |table, cx| {
                 Self::update_rows(table, cx, |rows| rows.set_torrents(torrents));
             });
