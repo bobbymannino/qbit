@@ -319,3 +319,83 @@ async fn sends_limits_as_whole_bytes() {
 
     client.set_global_upload_limit(u64::MAX).await.unwrap();
 }
+
+#[tokio::test]
+async fn reads_the_share_ratio_limit_from_the_preferences() {
+    let (server, client) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/app/preferences"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "max_ratio_enabled": true,
+            "max_ratio": 1.5,
+            "save_path": "/downloads",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let prefs = client.preferences().await.unwrap();
+    assert_eq!(prefs.share_ratio_limit(), Some(1.5));
+}
+
+#[tokio::test]
+async fn reads_a_disabled_share_ratio_limit_as_none() {
+    let (server, client) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/app/preferences"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "max_ratio_enabled": false,
+            "max_ratio": -1,
+        })))
+        .mount(&server)
+        .await;
+
+    assert_eq!(client.preferences().await.unwrap().share_ratio_limit(), None);
+}
+
+#[tokio::test]
+async fn sets_and_removes_the_share_ratio_limit() {
+    let (server, client) = setup().await;
+    // Checked a field at a time, as the key order depends on serde_json's features.
+    Mock::given(method("POST"))
+        .and(path("/api/v2/app/setPreferences"))
+        .and(body_string_contains(form_encode(r#""max_ratio_enabled":true"#)))
+        .and(body_string_contains(form_encode(r#""max_ratio":2.0"#)))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/app/setPreferences"))
+        .and(body_string(format!(
+            "json={}",
+            form_encode(r#"{"max_ratio_enabled":false}"#)
+        )))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client.set_share_ratio_limit(Some(2.0)).await.unwrap();
+    client.set_share_ratio_limit(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn reports_an_expired_session_when_setting_preferences() {
+    let (server, client) = setup().await;
+    expect(&server, "POST", "/api/v2/app/setPreferences", 403).await;
+
+    let result = client.set_share_ratio_limit(None).await;
+    assert!(matches!(result, Err(Error::NotLoggedIn)), "{result:?}");
+}
+
+/// `text` as `application/x-www-form-urlencoded`, like the client sends it.
+fn form_encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => char::from(byte).to_string(),
+            b' ' => "+".to_owned(),
+            byte => format!("%{byte:02X}"),
+        })
+        .collect()
+}
