@@ -60,6 +60,8 @@ enum Status {
 /// Who's logged in, and the main window showing their torrents, while there is one.
 pub struct Session {
     pub credentials: Credentials,
+    /// The logged-in client, replaced whenever the session expires and is logged in again.
+    client: Client,
     window: AnyWindowHandle,
 }
 
@@ -69,10 +71,50 @@ pub struct CurrentSession(Option<Session>);
 
 impl Global for CurrentSession {}
 
+/// The logged-in session's latest global transfer stats, for windows other than the main
+/// one (e.g. settings); `None` until first fetched, and while nobody is logged in.
+///
+/// Kept apart from [`CurrentSession`], so observing the session doesn't wake on every refresh.
+#[derive(Default)]
+pub struct LatestTransfer(Option<TransferInfo>);
+
+impl Global for LatestTransfer {}
+
+#[cfg(test)]
+impl Session {
+    /// Log in as `client`, shown in `window`, with `transfer` as the latest stats, without
+    /// opening a main window.
+    pub fn set_for_tests(cx: &mut App, client: Client, window: AnyWindowHandle, transfer: Option<TransferInfo>) {
+        let credentials = Credentials {
+            host: "http://localhost".into(),
+            username: "admin".into(),
+            password: String::new(),
+        };
+        cx.set_global(CurrentSession(Some(Self {
+            credentials,
+            client,
+            window,
+        })));
+        cx.set_global(LatestTransfer(transfer));
+    }
+}
+
+impl LatestTransfer {
+    /// The latest global transfer stats, if any.
+    pub fn get(cx: &App) -> Option<&TransferInfo> {
+        cx.try_global::<Self>().and_then(|latest| latest.0.as_ref())
+    }
+}
+
 impl Session {
     /// The logged-in session, if there is one.
     pub fn current(cx: &App) -> Option<&Self> {
         cx.try_global::<CurrentSession>().and_then(|current| current.0.as_ref())
+    }
+
+    /// The logged-in client, for requests from outside the main window (e.g. settings).
+    pub const fn client(&self) -> &Client {
+        &self.client
     }
 
     /// The main window showing this session's torrents.
@@ -95,6 +137,7 @@ impl Session {
         }
         // Forgotten now, so closing the main window below doesn't hand it to the tray icon.
         cx.set_global(CurrentSession(None));
+        cx.set_global(LatestTransfer(None));
         Tray::clear(cx);
         // Open the login window before closing the main one, so the app doesn't quit
         // for having no windows left.
@@ -123,6 +166,8 @@ pub struct MainWindow {
     limits: SpeedLimits,
     /// The status bar's speed limit inputs for every torrent.
     global_limits: SpeedLimits,
+    /// The window this is shown in, to tell whether it's the current session's.
+    window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
     /// Logs in and refreshes the torrents; dropped (and so stopped) with the window.
     _refresh: Task<()>,
@@ -221,10 +266,14 @@ impl MainWindow {
         subscriptions.push(cx.on_release(move |_, cx| {
             if Session::current(cx).is_some_and(|session| session.window == handle) {
                 cx.set_global(CurrentSession(None));
+                cx.set_global(LatestTransfer(None));
             }
         }));
+        // Nothing fetched for this session yet.
+        cx.set_global(LatestTransfer(None));
         cx.set_global(CurrentSession(Some(Session {
             credentials: credentials.clone(),
+            client: client.clone(),
             window: handle,
         })));
 
@@ -236,6 +285,7 @@ impl MainWindow {
             search,
             limits,
             global_limits,
+            window: handle,
             _subscriptions: subscriptions,
         }
     }
@@ -359,6 +409,9 @@ impl MainWindow {
                 Self::update_rows(table, cx, |rows| rows.set_torrents(torrents));
             });
             if transfer.is_some() {
+                if Session::current(cx).is_some_and(|session| session.window == this.window) {
+                    cx.set_global(LatestTransfer(transfer.clone()));
+                }
                 this.transfer = transfer;
             }
             this.status = Status::Ready;
@@ -646,6 +699,14 @@ impl MainWindow {
     /// Hand the logged-in client to the table so its play/pause buttons work.
     fn give_table_client(this: &WeakEntity<Self>, cx: &mut AsyncApp, client: Client, runtime: tokio::runtime::Handle) {
         this.update(cx, |this, cx| {
+            // Hand the new client to the session too, so settings use the live login.
+            if Session::current(cx).is_some_and(|session| session.window == this.window) {
+                cx.update_global::<CurrentSession, _>(|current, _| {
+                    if let Some(session) = &mut current.0 {
+                        session.client = client.clone();
+                    }
+                });
+            }
             this.table.update(cx, |table, cx| {
                 table.delegate_mut().set_client(client, runtime);
                 cx.notify();
