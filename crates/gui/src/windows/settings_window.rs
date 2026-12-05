@@ -8,6 +8,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         switch::Switch,
+        tab::{Tab, TabBar},
     },
     div,
     prelude::*,
@@ -25,8 +26,42 @@ use crate::{
 /// Width of the share ratio limit input.
 const SHARE_RATIO_INPUT_WIDTH: f32 = 96.0;
 
-/// The app's settings.
+/// A tab of the settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Category {
+    #[default]
+    General,
+    Transfers,
+    Account,
+    About,
+}
+
+impl Category {
+    /// Every category, in tab order.
+    const ALL: [Self; 4] = [Self::General, Self::Transfers, Self::Account, Self::About];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Transfers => "Transfers",
+            Self::Account => "Account",
+            Self::About => "About",
+        }
+    }
+
+    /// This category's position in [`Category::ALL`].
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|category| *category == self)
+            .unwrap_or_default()
+    }
+}
+
+/// The app's settings, in a tab per category.
 pub struct SettingsWindow {
+    /// The tab being shown.
+    category: Category,
     share_ratio: ShareRatio,
     _subscriptions: [Subscription; 5],
 }
@@ -112,6 +147,7 @@ impl SettingsWindow {
         });
 
         let mut this = Self {
+            category: Category::default(),
             share_ratio: ShareRatio {
                 input,
                 loaded: false,
@@ -150,7 +186,7 @@ impl OpenableWindow for SettingsWindow {
                 title: Some(format!("{APP_TITLE} — Settings").into()),
                 ..Default::default()
             }),
-            window_bounds: Some(WindowBounds::centered(None, Size::new(px(480.0), px(560.0)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, Size::new(px(480.0), px(400.0)), cx)),
             is_resizable: false,
             ..Default::default()
         }
@@ -497,56 +533,112 @@ impl SettingsWindow {
     }
 }
 
-impl Render for SettingsWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Before borrowing the theme, as filling in the input needs `cx` mutably.
-        let share_ratio = self.render_share_ratio(window, cx);
-        let theme = cx.theme();
+impl SettingsWindow {
+    /// Show `category`'s tab, first saving a share ratio limit typed in the one being left.
+    fn select(&mut self, category: Category, cx: &mut Context<Self>) {
+        if self.category == category {
+            return;
+        }
+        if self.category == Category::Transfers {
+            self.commit_share_ratio(cx);
+        }
+        self.category = category;
+        cx.notify();
+    }
 
+    /// A tab for each category.
+    fn render_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        TabBar::new("settings-tabs")
+            .underline()
+            .px_8()
+            .selected_index(self.category.index())
+            .children(Category::ALL.map(|category| Tab::new().label(category.label())))
+            .on_click(move |index, _, cx| {
+                let Some(category) = Category::ALL.get(*index).copied() else { return };
+                view.update(cx, |this, cx| this.select(category, cx)).ok();
+            })
+    }
+
+    /// A muted line of text, for a tab with nothing to show.
+    fn render_note(message: &'static str, cx: &App) -> AnyElement {
+        div()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(message)
+            .into_any_element()
+    }
+
+    /// The app's version and links, and ways to give feedback.
+    fn render_about(cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
         let link = |id: &'static str, label: &'static str, url: &'static str| {
             Button::new(id)
                 .link()
                 .label(label)
+                .small()
                 .on_click(move |_, _, cx| cx.open_url(url))
         };
 
-        let content = v_flex()
-            .flex_1()
-            .min_h_0()
-            .p_8()
-            .justify_between()
+        v_flex()
+            .gap_6()
             .child(
                 v_flex()
-                    .gap_6()
-                    .child(div().child("Settings").font_bold().text_2xl())
-                    .child(Self::render_updates(cx))
-                    .children(Self::render_tray(cx))
-                    .children(share_ratio)
-                    .children(Self::render_account(cx))
-                    .child(Self::render_feedback(cx)),
-            )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .text_sm()
+                    .gap_1()
                     .child(
                         div()
-                            .text_color(theme.muted_foreground)
+                            .text_sm()
+                            .font_medium()
                             .child(format!("{APP_TITLE} v{APP_VERSION}")),
                     )
-                    .child(h_flex().gap_4().child(link("repo", "GitHub", REPO_URL)).child(link(
-                        "changelog",
-                        "Changelog",
-                        RELEASES_URL,
-                    ))),
-            );
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(link("repo", "GitHub", REPO_URL))
+                            .child(link("changelog", "Changelog", RELEASES_URL)),
+                    ),
+            )
+            .child(Self::render_feedback(cx))
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.category {
+            Category::General => v_flex()
+                .gap_6()
+                .child(Self::render_updates(cx))
+                .children(Self::render_tray(cx))
+                .into_any_element(),
+            Category::Transfers => self
+                .render_share_ratio(window, cx)
+                .unwrap_or_else(|| Self::render_note("Log in to change transfer settings.", cx)),
+            Category::Account => Self::render_account(cx).map_or_else(
+                || Self::render_note("Not logged in.", cx),
+                IntoElement::into_any_element,
+            ),
+            Category::About => Self::render_about(cx).into_any_element(),
+        };
+        let tabs = self.render_tabs(cx);
+        let theme = cx.theme();
 
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .children(client_title_bar(window, format!("{APP_TITLE} — Settings")))
-            .child(content)
+            .child(div().pt_4().child(tabs))
+            .child(
+                v_flex()
+                    .id("settings-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_8()
+                    .child(body),
+            )
     }
 }
 
@@ -592,5 +684,33 @@ mod tests {
         assert_eq!(format_ratio(Some(1.5)), "1.5");
         assert_eq!(format_ratio(Some(0.0)), "0");
         assert_eq!(format_ratio(Some(1.234)), "1.23");
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
+
+    use super::{Category, SettingsWindow};
+    use crate::test_support::open_window;
+
+    #[test]
+    fn indexes_categories_in_tab_order() {
+        for (index, category) in Category::ALL.into_iter().enumerate() {
+            assert_eq!(category.index(), index);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn renders_every_tab(cx: &mut TestAppContext) {
+        let (handle, view) = open_window(cx, |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)));
+        for category in Category::ALL {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |this, cx| this.select(category, cx));
+                window.render_frame(cx);
+            })
+            .unwrap();
+            assert_eq!(view.read_with(cx, |this, _| this.category), category);
+        }
     }
 }
