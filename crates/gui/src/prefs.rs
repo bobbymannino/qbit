@@ -24,6 +24,17 @@ pub struct Prefs {
     pub column_widths: BTreeMap<String, f32>,
     /// Whether the menu bar shows how many torrents are downloading and uploading.
     pub tray_icon: bool,
+    /// The torrent table column the user sorted by, if any.
+    pub sort: Option<SavedSort>,
+}
+
+/// A column the torrent table is sorted by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSort {
+    /// The column's key.
+    pub column: String,
+    /// Whether it's sorted from highest to lowest, rather than lowest to highest.
+    pub descending: bool,
 }
 
 impl Prefs {
