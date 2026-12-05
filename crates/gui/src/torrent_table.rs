@@ -22,7 +22,7 @@ use tokio::runtime::Handle;
 
 use crate::{
     format::{format_bytes, format_eta, format_speed},
-    prefs::Prefs,
+    prefs::{Prefs, SavedSort},
 };
 
 /// Which torrents the table shows.
@@ -331,6 +331,36 @@ impl TorrentTable {
         self.columns = TorrentColumn::ordered(keys);
     }
 
+    /// Sort by the column saved by [`Self::saved_sort`], if it's still one that sorts.
+    ///
+    /// Call before the table is built from this delegate, so its header shows the arrow.
+    pub fn set_sort(&mut self, saved: Option<&SavedSort>) {
+        self.sort = saved.and_then(|saved| {
+            let column = TorrentColumn::from_key(&saved.column)?;
+            column.column().sort?;
+            let sort = if saved.descending {
+                ColumnSort::Descending
+            } else {
+                ColumnSort::Ascending
+            };
+            Some((column, sort))
+        });
+        self.apply_view();
+    }
+
+    /// The column and direction sorted by, for [`Self::set_sort`]; `None` if unsorted.
+    pub fn saved_sort(&self) -> Option<SavedSort> {
+        let (column, descending) = match self.sort? {
+            (_, ColumnSort::Default) => return None,
+            (column, ColumnSort::Ascending) => (column, false),
+            (column, ColumnSort::Descending) => (column, true),
+        };
+        Some(SavedSort {
+            column: column.key().to_owned(),
+            descending,
+        })
+    }
+
     /// The keys of the columns in display order, for [`Self::set_column_order`].
     pub fn column_order(&self) -> Vec<String> {
         let columns = if self.columns.is_empty() {
@@ -367,6 +397,19 @@ impl TorrentTable {
             .iter()
             .map(|(column, width)| (column.key().to_owned(), *width))
             .collect()
+    }
+
+    /// `column`'s header, at its saved width, with an arrow if it's the one sorted by
+    /// (e.g. after restoring a saved sort).
+    fn header(&self, column: TorrentColumn) -> Column {
+        let header = self
+            .widths
+            .get(&column)
+            .map_or_else(|| column.column(), |width| column.column().width(px(*width)));
+        match self.sort {
+            Some((sorted, sort)) if sorted == column => header.sort(sort),
+            _ => header,
+        }
     }
 
     /// The column shown at display index `col_ix`.
@@ -611,12 +654,8 @@ impl TableDelegate for TorrentTable {
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
-        let Some(column) = self.column_at(col_ix) else {
-            return Column::default();
-        };
-        self.widths
-            .get(&column)
-            .map_or_else(|| column.column(), |width| column.column().width(px(*width)))
+        self.column_at(col_ix)
+            .map_or_else(Column::default, |column| self.header(column))
     }
 
     fn move_column(&mut self, col_ix: usize, to_ix: usize, _window: &mut Window, _cx: &mut Context<TableState<Self>>) {
@@ -644,6 +683,8 @@ impl TableDelegate for TorrentTable {
 
         self.sort = Some((column, sort));
         self.apply_view();
+        let saved = self.saved_sort();
+        Prefs::update(|prefs| prefs.sort = saved);
     }
 
     fn render_td(
@@ -796,7 +837,7 @@ mod tests {
     use qbittorrent::Torrent;
 
     use super::{Filter, TorrentColumn, TorrentTable};
-    use crate::test_support::torrent;
+    use crate::{prefs::SavedSort, test_support::torrent};
 
     /// A table showing `torrents`.
     fn table(torrents: Vec<Torrent>) -> TorrentTable {
@@ -951,6 +992,54 @@ mod tests {
         ];
         table.set_column_order(saved);
         assert_eq!(table.column_order(), saved);
+    }
+
+    #[test]
+    fn restores_a_saved_sort_with_its_arrow() {
+        let mut table = table(mixed());
+        let saved = SavedSort {
+            column: "name".into(),
+            descending: true,
+        };
+        table.set_sort(Some(&saved));
+
+        assert_eq!(shown(&table), ["a", "e", "c", "b", "d"]);
+        assert_eq!(table.header(TorrentColumn::Name).sort, Some(ColumnSort::Descending));
+        assert_eq!(table.header(TorrentColumn::Size).sort, Some(ColumnSort::Default));
+        assert_eq!(table.saved_sort(), Some(saved));
+    }
+
+    #[test]
+    fn ignores_a_saved_sort_by_a_column_that_cant_sort() {
+        let mut table = table(mixed());
+        for column in ["toggle", "nonsense"] {
+            let saved = SavedSort {
+                column: column.into(),
+                descending: false,
+            };
+            table.set_sort(Some(&saved));
+            assert_eq!(table.saved_sort(), None);
+            assert_eq!(shown(&table), ["a", "b", "c", "d", "e"]);
+        }
+    }
+
+    #[test]
+    fn saves_each_sort_direction() {
+        let mut table = TorrentTable::new();
+        let saved = |descending| {
+            Some(SavedSort {
+                column: "ratio".into(),
+                descending,
+            })
+        };
+
+        table.sort = Some((TorrentColumn::Ratio, ColumnSort::Ascending));
+        assert_eq!(table.saved_sort(), saved(false));
+        table.sort = Some((TorrentColumn::Ratio, ColumnSort::Descending));
+        assert_eq!(table.saved_sort(), saved(true));
+        // Clicking a third time goes back to qBittorrent's order, which isn't saved.
+        table.sort = Some((TorrentColumn::Ratio, ColumnSort::Default));
+        assert_eq!(table.saved_sort(), None);
     }
 
     #[test]

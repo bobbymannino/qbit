@@ -188,6 +188,7 @@ impl MainWindow {
         let prefs = Prefs::load();
         rows.set_column_order(prefs.column_order.iter().map(String::as_str));
         rows.set_column_widths(prefs.column_widths.iter().map(|(key, width)| (key.as_str(), *width)));
+        rows.set_sort(prefs.sort.as_ref());
         if let Some(runtime) = Tokio::handle(cx) {
             rows.set_client(client.clone(), runtime);
         }
