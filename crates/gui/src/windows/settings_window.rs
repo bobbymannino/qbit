@@ -1,11 +1,12 @@
 use gpui_kit::{
-    AnyWindowHandle, App, Context, Global, Render, SharedString, Size, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, Global, Render, SharedString, Size,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
     assets::IconName,
     base::{StyledExt as _, h_flex, v_flex},
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
         switch::Switch,
     },
     div,
@@ -15,14 +16,36 @@ use gpui_kit::{
 
 use crate::{
     consts::{APP_ID, APP_TITLE, APP_VERSION, NEW_ISSUE_URL, RELEASES_URL, REPO_URL},
+    runtime::Tokio,
     tray::Tray,
     update::{Status, Updater},
     windows::{CurrentSession, OpenableWindow, Session, client_title_bar},
 };
 
+/// Width of the share ratio limit input.
+const SHARE_RATIO_INPUT_WIDTH: f32 = 96.0;
+
 /// The app's settings.
 pub struct SettingsWindow {
-    _subscriptions: [Subscription; 4],
+    share_ratio: ShareRatio,
+    _subscriptions: [Subscription; 5],
+}
+
+/// The global share ratio limit, as set in qBittorrent.
+struct ShareRatio {
+    input: Entity<InputState>,
+    /// Whether `current` has been loaded from qBittorrent.
+    loaded: bool,
+    /// The limit qBittorrent last reported; `None` for no limit.
+    current: Option<f64>,
+    /// Whether the input should be filled in from `current` on the next render.
+    refill: bool,
+    /// Whether a new limit is being sent.
+    sending: bool,
+    /// What went wrong loading or saving the limit, if anything.
+    error: Option<SharedString>,
+    /// Tells loads apart, so only the latest one (e.g. after logging in again) is kept.
+    load_id: u64,
 }
 
 /// The open settings window, if any, so there's only ever one.
@@ -53,7 +76,7 @@ impl SettingsWindow {
     /// otherwise focus it.
     fn open_or(cx: &mut App, close: bool) {
         let Some(handle) = Self::handle(cx) else {
-            match Self::open_window(cx, |_, cx| Self::new(cx)) {
+            match Self::open_window(cx, Self::new) {
                 Ok(handle) => cx.set_global(OpenSettings(Some(handle))),
                 Err(err) => eprintln!("Failed to open the settings window: {err}"),
             }
@@ -76,19 +99,46 @@ impl SettingsWindow {
         });
     }
 
-    fn new(cx: &mut Context<Self>) -> Self {
-        Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Unlimited")
+                .validate(|text, _| is_partial_ratio(text))
+        });
+        let commit_on_enter_or_leave = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.commit_share_ratio(cx);
+            }
+        });
+
+        let mut this = Self {
+            share_ratio: ShareRatio {
+                input,
+                loaded: false,
+                current: None,
+                refill: false,
+                sending: false,
+                error: None,
+                load_id: 0,
+            },
             _subscriptions: [
                 // Forget this window in `OpenSettings` once it's gone.
                 cx.on_release(|_, cx| cx.set_global(OpenSettings(None))),
-                // Redraw when logging in or out, so the account section follows.
-                cx.observe_global::<CurrentSession>(|_, cx| cx.notify()),
+                // Redraw when logging in or out, so the account section follows, and
+                // load the share ratio limit of whoever is logged in now.
+                cx.observe_global::<CurrentSession>(|this, cx| {
+                    this.load_share_ratio(cx);
+                    cx.notify();
+                }),
                 // Redraw as an update check or install goes on.
                 cx.observe_global::<Updater>(|_, cx| cx.notify()),
                 // Redraw when the tray icon is turned on or off.
                 cx.observe_global::<Tray>(|_, cx| cx.notify()),
+                commit_on_enter_or_leave,
             ],
-        }
+        };
+        this.load_share_ratio(cx);
+        this
     }
 }
 
@@ -100,7 +150,7 @@ impl OpenableWindow for SettingsWindow {
                 title: Some(format!("{APP_TITLE} — Settings").into()),
                 ..Default::default()
             }),
-            window_bounds: Some(WindowBounds::centered(None, Size::new(px(480.0), px(480.0)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, Size::new(px(480.0), px(560.0)), cx)),
             is_resizable: false,
             ..Default::default()
         }
@@ -250,6 +300,169 @@ impl SettingsWindow {
 }
 
 impl SettingsWindow {
+    /// Fetch the logged-in session's share ratio limit; forgets it while nobody is logged in.
+    fn load_share_ratio(&mut self, cx: &Context<Self>) {
+        let share_ratio = &mut self.share_ratio;
+        share_ratio.loaded = false;
+        share_ratio.error = None;
+        share_ratio.load_id = share_ratio.load_id.wrapping_add(1);
+        let id = share_ratio.load_id;
+        let (Some(session), Some(runtime)) = (Session::current(cx), Tokio::handle(cx)) else {
+            return;
+        };
+
+        let client = session.client().clone();
+        let request = runtime.spawn(async move { client.preferences().await });
+        cx.spawn(async move |this, cx| {
+            let loaded = match request.await {
+                Ok(Ok(prefs)) => Ok(prefs.share_ratio_limit()),
+                Ok(Err(err)) => Err(format!("Couldn't load the share ratio limit: {err}")),
+                Err(err) => Err(format!("Loading the share ratio limit failed: {err}")),
+            };
+            this.update(cx, |this, cx| {
+                let share_ratio = &mut this.share_ratio;
+                if share_ratio.load_id != id {
+                    return;
+                }
+                match loaded {
+                    Ok(limit) => {
+                        share_ratio.loaded = true;
+                        share_ratio.current = limit;
+                        share_ratio.refill = true;
+                    }
+                    Err(message) => {
+                        eprintln!("{message}");
+                        share_ratio.error = Some(message.into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Send the typed share ratio limit to qBittorrent, if it's valid and has changed.
+    fn commit_share_ratio(&mut self, cx: &mut Context<Self>) {
+        let share_ratio = &mut self.share_ratio;
+        if !share_ratio.loaded || share_ratio.sending {
+            return;
+        }
+        let text = share_ratio.input.read(cx).value();
+        let Ok(limit) = parse_ratio(text.trim()) else {
+            // Put back what qBittorrent has, e.g. after typing just ".".
+            share_ratio.refill = true;
+            cx.notify();
+            return;
+        };
+        if format_ratio(limit) == format_ratio(share_ratio.current) {
+            return;
+        }
+        let (Some(session), Some(runtime)) = (Session::current(cx), Tokio::handle(cx)) else {
+            return;
+        };
+
+        let client = session.client().clone();
+        let request = runtime.spawn(async move { client.set_share_ratio_limit(limit).await });
+        share_ratio.sending = true;
+        share_ratio.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let sent = match request.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(format!("Couldn't save the share ratio limit: {err}")),
+                Err(err) => Err(format!("Saving the share ratio limit failed: {err}")),
+            };
+            this.update(cx, |this, cx| {
+                let share_ratio = &mut this.share_ratio;
+                share_ratio.sending = false;
+                match sent {
+                    Ok(()) => share_ratio.current = limit,
+                    Err(message) => {
+                        eprintln!("{message}");
+                        share_ratio.error = Some(message.into());
+                    }
+                }
+                // Show the limit as saved, or put the old one back if it wasn't.
+                share_ratio.refill = true;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// An input for the global share ratio limit; `None` while nobody is logged in.
+    fn render_share_ratio(&mut self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        Session::current(cx)?;
+        let share_ratio = &mut self.share_ratio;
+        if share_ratio.refill && share_ratio.loaded {
+            share_ratio.refill = false;
+            let shown = format_ratio(share_ratio.current);
+            share_ratio
+                .input
+                .update(cx, |input, cx| input.set_value(shown, window, cx));
+        }
+
+        let theme = cx.theme();
+        let (message, color) = share_ratio.error.as_ref().map_or_else(
+            || {
+                (
+                    "Stop seeding torrents once they've uploaded this many times their size.".into(),
+                    theme.muted_foreground,
+                )
+            },
+            |error| (error.clone(), theme.danger),
+        );
+
+        Some(
+            h_flex()
+                .justify_between()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().text_sm().font_medium().child("Share ratio limit"))
+                        .child(div().text_sm().text_color(color).child(message)),
+                )
+                .child(
+                    div().flex_none().w(px(SHARE_RATIO_INPUT_WIDTH)).child(
+                        Input::new(&share_ratio.input)
+                            .small()
+                            .disabled(!share_ratio.loaded || share_ratio.sending),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// Whether `text` could be (the start of) a ratio: digits with at most one `.`.
+fn is_partial_ratio(text: &str) -> bool {
+    text.chars().all(|c| c.is_ascii_digit() || c == '.') && text.matches('.').count() <= 1
+}
+
+/// A typed share ratio limit; empty is no limit, and anything that isn't a ratio is an error.
+fn parse_ratio(text: &str) -> Result<Option<f64>, ()> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<f64>() {
+        Ok(ratio) if ratio.is_finite() && ratio >= 0.0 => Ok(Some(ratio)),
+        _ => Err(()),
+    }
+}
+
+/// A share ratio limit as shown in the input, to two decimal places at most; empty for none.
+fn format_ratio(limit: Option<f64>) -> String {
+    limit.map_or_else(String::new, |ratio| {
+        let text = format!("{ratio:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    })
+}
+
+impl SettingsWindow {
     /// Links to open a bug report, feature request or test request on GitHub.
     fn render_feedback(cx: &App) -> impl IntoElement {
         let theme = cx.theme();
@@ -286,6 +499,8 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Before borrowing the theme, as filling in the input needs `cx` mutably.
+        let share_ratio = self.render_share_ratio(window, cx);
         let theme = cx.theme();
 
         let link = |id: &'static str, label: &'static str, url: &'static str| {
@@ -306,6 +521,7 @@ impl Render for SettingsWindow {
                     .child(div().child("Settings").font_bold().text_2xl())
                     .child(Self::render_updates(cx))
                     .children(Self::render_tray(cx))
+                    .children(share_ratio)
                     .children(Self::render_account(cx))
                     .child(Self::render_feedback(cx)),
             )
@@ -331,5 +547,50 @@ impl Render for SettingsWindow {
             .text_color(theme.foreground)
             .children(client_title_bar(window, format!("{APP_TITLE} — Settings")))
             .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_ratio, is_partial_ratio, parse_ratio};
+
+    #[test]
+    fn accepts_digits_and_one_dot_while_typing() {
+        for text in ["", "1", "1.", ".5", "12.25"] {
+            assert!(is_partial_ratio(text), "{text}");
+        }
+        for text in ["1..2", "1.2.3", "-1", "2x", "1,5"] {
+            assert!(!is_partial_ratio(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn parses_empty_as_no_limit() {
+        assert_eq!(parse_ratio(""), Ok(None));
+    }
+
+    #[test]
+    fn parses_ratios() {
+        assert_eq!(parse_ratio("2"), Ok(Some(2.0)));
+        assert_eq!(parse_ratio("1.5"), Ok(Some(1.5)));
+        assert_eq!(parse_ratio(".5"), Ok(Some(0.5)));
+    }
+
+    #[test]
+    fn rejects_what_isnt_a_ratio() {
+        assert_eq!(parse_ratio("."), Err(()));
+        assert_eq!(parse_ratio("-1"), Err(()));
+        assert_eq!(parse_ratio("inf"), Err(()));
+        assert_eq!(parse_ratio(&"9".repeat(400)), Err(()));
+    }
+
+    #[test]
+    fn formats_ratios_without_trailing_zeros() {
+        assert_eq!(format_ratio(None), "");
+        assert_eq!(format_ratio(Some(2.0)), "2");
+        assert_eq!(format_ratio(Some(10.0)), "10");
+        assert_eq!(format_ratio(Some(1.5)), "1.5");
+        assert_eq!(format_ratio(Some(0.0)), "0");
+        assert_eq!(format_ratio(Some(1.234)), "1.23");
     }
 }

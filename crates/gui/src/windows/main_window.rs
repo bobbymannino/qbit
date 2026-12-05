@@ -60,6 +60,8 @@ enum Status {
 /// Who's logged in, and the main window showing their torrents, while there is one.
 pub struct Session {
     pub credentials: Credentials,
+    /// The logged-in client, replaced whenever the session expires and is logged in again.
+    client: Client,
     window: AnyWindowHandle,
 }
 
@@ -73,6 +75,11 @@ impl Session {
     /// The logged-in session, if there is one.
     pub fn current(cx: &App) -> Option<&Self> {
         cx.try_global::<CurrentSession>().and_then(|current| current.0.as_ref())
+    }
+
+    /// The logged-in client, for requests from outside the main window (e.g. settings).
+    pub const fn client(&self) -> &Client {
+        &self.client
     }
 
     /// The main window showing this session's torrents.
@@ -123,6 +130,8 @@ pub struct MainWindow {
     limits: SpeedLimits,
     /// The status bar's speed limit inputs for every torrent.
     global_limits: SpeedLimits,
+    /// The window this is shown in, to tell whether it's the current session's.
+    window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
     /// Logs in and refreshes the torrents; dropped (and so stopped) with the window.
     _refresh: Task<()>,
@@ -225,6 +234,7 @@ impl MainWindow {
         }));
         cx.set_global(CurrentSession(Some(Session {
             credentials: credentials.clone(),
+            client: client.clone(),
             window: handle,
         })));
 
@@ -236,6 +246,7 @@ impl MainWindow {
             search,
             limits,
             global_limits,
+            window: handle,
             _subscriptions: subscriptions,
         }
     }
@@ -646,6 +657,14 @@ impl MainWindow {
     /// Hand the logged-in client to the table so its play/pause buttons work.
     fn give_table_client(this: &WeakEntity<Self>, cx: &mut AsyncApp, client: Client, runtime: tokio::runtime::Handle) {
         this.update(cx, |this, cx| {
+            // Hand the new client to the session too, so settings use the live login.
+            if Session::current(cx).is_some_and(|session| session.window == this.window) {
+                cx.update_global::<CurrentSession, _>(|current, _| {
+                    if let Some(session) = &mut current.0 {
+                        session.client = client.clone();
+                    }
+                });
+            }
             this.table.update(cx, |table, cx| {
                 table.delegate_mut().set_client(client, runtime);
                 cx.notify();
