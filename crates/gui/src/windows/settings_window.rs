@@ -18,13 +18,20 @@ use gpui_kit::{
 use crate::{
     consts::{APP_ID, APP_TITLE, APP_VERSION, NEW_ISSUE_URL, RELEASES_URL, REPO_URL},
     runtime::Tokio,
+    speed_limits::{Direction, Limits, SpeedLimits},
     tray::Tray,
     update::{Status, Updater},
-    windows::{CurrentSession, OpenableWindow, Session, client_title_bar},
+    windows::{CurrentSession, LatestTransfer, OpenableWindow, Session, client_title_bar},
 };
 
 /// Width of the share ratio limit input.
 const SHARE_RATIO_INPUT_WIDTH: f32 = 96.0;
+
+/// Width of the global speed limit inputs, which have room for a `KiB/s` suffix.
+const SPEED_LIMIT_INPUT_WIDTH: f32 = 140.0;
+
+/// What the global speed limit inputs are filled in for.
+const SPEED_LIMITS_KEY: &str = "global";
 
 /// A tab of the settings window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,8 +69,10 @@ impl Category {
 pub struct SettingsWindow {
     /// The tab being shown.
     category: Category,
+    /// The global download and upload speed limits, as also set from the main window's status bar.
+    speed_limits: SpeedLimits,
     share_ratio: ShareRatio,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: Vec<Subscription>,
 }
 
 /// The global share ratio limit, as set in qBittorrent.
@@ -146,8 +155,14 @@ impl SettingsWindow {
             }
         });
 
+        let speed_limits = SpeedLimits::new(window, cx);
+        let commit_speed_limits = speed_limits.subscribe(window, cx, |this: &mut Self, direction, cx| {
+            this.commit_speed_limit(direction, cx);
+        });
+
         let mut this = Self {
             category: Category::default(),
+            speed_limits,
             share_ratio: ShareRatio {
                 input,
                 loaded: false,
@@ -170,8 +185,13 @@ impl SettingsWindow {
                 cx.observe_global::<Updater>(|_, cx| cx.notify()),
                 // Redraw when the tray icon is turned on or off.
                 cx.observe_global::<Tray>(|_, cx| cx.notify()),
+                // Redraw as the main window fetches the global speed limits.
+                cx.observe_global::<LatestTransfer>(|_, cx| cx.notify()),
                 commit_on_enter_or_leave,
-            ],
+            ]
+            .into_iter()
+            .chain(commit_speed_limits)
+            .collect(),
         };
         this.load_share_ratio(cx);
         this
@@ -428,9 +448,8 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// An input for the global share ratio limit; `None` while nobody is logged in.
-    fn render_share_ratio(&mut self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        Session::current(cx)?;
+    /// An input for the global share ratio limit.
+    fn render_share_ratio(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
         let share_ratio = &mut self.share_ratio;
         if share_ratio.refill && share_ratio.loaded {
             share_ratio.refill = false;
@@ -451,7 +470,89 @@ impl SettingsWindow {
             |error| (error.clone(), theme.danger),
         );
 
-        Some(
+        h_flex()
+            .justify_between()
+            .gap_4()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_sm().font_medium().child("Share ratio limit"))
+                    .child(div().text_sm().text_color(color).child(message)),
+            )
+            .child(
+                div().flex_none().w(px(SHARE_RATIO_INPUT_WIDTH)).child(
+                    Input::new(&share_ratio.input)
+                        .small()
+                        .disabled(!share_ratio.loaded || share_ratio.sending),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+impl SettingsWindow {
+    /// Send the typed global `direction` speed limit, if it has changed.
+    fn commit_speed_limit(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        let Some(current) = LatestTransfer::get(cx).map(Limits::from) else { return };
+        let (Some(session), Some(runtime)) = (Session::current(cx), Tokio::handle(cx)) else {
+            return;
+        };
+        let client = session.client().clone();
+        let send_limit = |limit| {
+            Some(runtime.spawn(async move {
+                let result = match direction {
+                    Direction::Download => client.set_global_download_limit(limit).await,
+                    Direction::Upload => client.set_global_upload_limit(limit).await,
+                };
+                result
+                    .inspect_err(|err| eprintln!("Failed to set the global {direction:?} limit: {err}"))
+                    .is_ok()
+            }))
+        };
+        let Some(sent) = self.speed_limits.commit(direction, current, send_limit, cx) else {
+            return;
+        };
+
+        // Keep the input disabled until qBittorrent has answered.
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // A failed request is logged by the task.
+            let succeeded = sent.request.await.unwrap_or(false);
+            this.update(cx, |this, cx| {
+                this.speed_limits.finish(sent.direction, sent.id, succeeded);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Inputs for the total download and upload speed of every torrent.
+    fn render_speed_limits(&mut self, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+        let loaded = if let Some(current) = LatestTransfer::get(cx).map(Limits::from) {
+            self.speed_limits.sync(SPEED_LIMITS_KEY, current, window, cx);
+            true
+        } else {
+            false
+        };
+
+        let theme = cx.theme();
+        let row = |direction: Direction| {
+            let (id, input, title, description) = match direction {
+                Direction::Download => (
+                    "global-download-limit",
+                    &self.speed_limits.download,
+                    "Download speed limit",
+                    "The most every torrent may download at, together.",
+                ),
+                Direction::Upload => (
+                    "global-upload-limit",
+                    &self.speed_limits.upload,
+                    "Upload speed limit",
+                    "The most every torrent may upload at, together.",
+                ),
+            };
             h_flex()
                 .justify_between()
                 .gap_4()
@@ -459,18 +560,36 @@ impl SettingsWindow {
                     v_flex()
                         .min_w_0()
                         .gap_1()
-                        .child(div().text_sm().font_medium().child("Share ratio limit"))
-                        .child(div().text_sm().text_color(color).child(message)),
+                        .child(div().text_sm().font_medium().child(title))
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(description)),
                 )
                 .child(
-                    div().flex_none().w(px(SHARE_RATIO_INPUT_WIDTH)).child(
-                        Input::new(&share_ratio.input)
+                    div().flex_none().w(px(SPEED_LIMIT_INPUT_WIDTH)).child(
+                        Input::new(input)
+                            .id(id)
+                            .suffix(div().text_xs().text_color(theme.muted_foreground).child("KiB/s"))
                             .small()
-                            .disabled(!share_ratio.loaded || share_ratio.sending),
+                            .disabled(!loaded || self.speed_limits.is_sending(direction)),
                     ),
                 )
-                .into_any_element(),
-        )
+        };
+
+        v_flex()
+            .gap_6()
+            .child(row(Direction::Download))
+            .child(row(Direction::Upload))
+    }
+
+    /// Speed and share ratio limits; a note while nobody is logged in.
+    fn render_transfers(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
+        if Session::current(cx).is_none() {
+            return Self::render_note("Log in to change transfer settings.", cx);
+        }
+        v_flex()
+            .gap_6()
+            .child(self.render_speed_limits(window, cx))
+            .child(self.render_share_ratio(window, cx))
+            .into_any_element()
     }
 }
 
@@ -540,6 +659,8 @@ impl SettingsWindow {
             return;
         }
         if self.category == Category::Transfers {
+            self.commit_speed_limit(Direction::Download, cx);
+            self.commit_speed_limit(Direction::Upload, cx);
             self.commit_share_ratio(cx);
         }
         self.category = category;
@@ -612,9 +733,7 @@ impl Render for SettingsWindow {
                 .child(Self::render_updates(cx))
                 .children(Self::render_tray(cx))
                 .into_any_element(),
-            Category::Transfers => self
-                .render_share_ratio(window, cx)
-                .unwrap_or_else(|| Self::render_note("Log in to change transfer settings.", cx)),
+            Category::Transfers => self.render_transfers(window, cx),
             Category::Account => Self::render_account(cx).map_or_else(
                 || Self::render_note("Not logged in.", cx),
                 IntoElement::into_any_element,
@@ -689,10 +808,34 @@ mod tests {
 
 #[cfg(test)]
 mod ui_tests {
-    use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, test::TestWindowExt as _};
+    use qbittorrent::TransferInfo;
 
     use super::{Category, SettingsWindow};
-    use crate::test_support::open_window;
+    use crate::{
+        test_support::{MockQbittorrent, open_window},
+        windows::Session,
+    };
+
+    /// Whether clicking the `id` input lets the user type in it.
+    fn editable(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> bool {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.render_frame(cx);
+            window.find(id).focused().unwrap_or(false)
+        })
+        .unwrap()
+    }
+
+    /// Show `category`'s tab and render it.
+    fn select(cx: &mut TestAppContext, (handle, view): &(AnyWindowHandle, Entity<SettingsWindow>), category: Category) {
+        cx.update_window(*handle, |_, window, cx| {
+            view.update(cx, |this, cx| this.select(category, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
 
     #[test]
     fn indexes_categories_in_tab_order() {
@@ -703,14 +846,44 @@ mod ui_tests {
 
     #[gpui_kit::test]
     fn renders_every_tab(cx: &mut TestAppContext) {
-        let (handle, view) = open_window(cx, |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)));
+        let view = open_window(cx, |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)));
         for category in Category::ALL {
-            cx.update_window(handle, |_, window, cx| {
-                view.update(cx, |this, cx| this.select(category, cx));
-                window.render_frame(cx);
-            })
-            .unwrap();
-            assert_eq!(view.read_with(cx, |this, _| this.category), category);
+            select(cx, &view, category);
+            assert_eq!(view.1.read_with(cx, |this, _| this.category), category);
         }
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_global_speed_limits_in_the_transfers_tab(cx: &mut TestAppContext) {
+        let qbittorrent = MockQbittorrent::start();
+        let view = open_window(cx, |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)));
+        let transfer = TransferInfo {
+            dl_info_speed: 0,
+            up_info_speed: 0,
+            dl_info_data: 0,
+            up_info_data: 0,
+            dl_rate_limit: 512_000,
+            up_rate_limit: 0,
+        };
+        cx.update(|cx| Session::set_for_tests(cx, qbittorrent.client.clone(), view.0, Some(transfer)));
+        select(cx, &view, Category::Transfers);
+
+        cx.update_window(view.0, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("global-download-limit").value(), Some("500"));
+            assert_eq!(window.find("global-upload-limit").value(), Some(""));
+        })
+        .unwrap();
+        assert!(editable(cx, view.0, "global-download-limit"));
+    }
+
+    #[gpui_kit::test]
+    fn disables_the_speed_limits_until_they_are_fetched(cx: &mut TestAppContext) {
+        let qbittorrent = MockQbittorrent::start();
+        let view = open_window(cx, |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)));
+        cx.update(|cx| Session::set_for_tests(cx, qbittorrent.client.clone(), view.0, None));
+        select(cx, &view, Category::Transfers);
+
+        assert!(!editable(cx, view.0, "global-download-limit"));
     }
 }

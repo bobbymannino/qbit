@@ -71,6 +71,41 @@ pub struct CurrentSession(Option<Session>);
 
 impl Global for CurrentSession {}
 
+/// The logged-in session's latest global transfer stats, for windows other than the main
+/// one (e.g. settings); `None` until first fetched, and while nobody is logged in.
+///
+/// Kept apart from [`CurrentSession`], so observing the session doesn't wake on every refresh.
+#[derive(Default)]
+pub struct LatestTransfer(Option<TransferInfo>);
+
+impl Global for LatestTransfer {}
+
+#[cfg(test)]
+impl Session {
+    /// Log in as `client`, shown in `window`, with `transfer` as the latest stats, without
+    /// opening a main window.
+    pub fn set_for_tests(cx: &mut App, client: Client, window: AnyWindowHandle, transfer: Option<TransferInfo>) {
+        let credentials = Credentials {
+            host: "http://localhost".into(),
+            username: "admin".into(),
+            password: String::new(),
+        };
+        cx.set_global(CurrentSession(Some(Self {
+            credentials,
+            client,
+            window,
+        })));
+        cx.set_global(LatestTransfer(transfer));
+    }
+}
+
+impl LatestTransfer {
+    /// The latest global transfer stats, if any.
+    pub fn get(cx: &App) -> Option<&TransferInfo> {
+        cx.try_global::<Self>().and_then(|latest| latest.0.as_ref())
+    }
+}
+
 impl Session {
     /// The logged-in session, if there is one.
     pub fn current(cx: &App) -> Option<&Self> {
@@ -102,6 +137,7 @@ impl Session {
         }
         // Forgotten now, so closing the main window below doesn't hand it to the tray icon.
         cx.set_global(CurrentSession(None));
+        cx.set_global(LatestTransfer(None));
         Tray::clear(cx);
         // Open the login window before closing the main one, so the app doesn't quit
         // for having no windows left.
@@ -230,8 +266,11 @@ impl MainWindow {
         subscriptions.push(cx.on_release(move |_, cx| {
             if Session::current(cx).is_some_and(|session| session.window == handle) {
                 cx.set_global(CurrentSession(None));
+                cx.set_global(LatestTransfer(None));
             }
         }));
+        // Nothing fetched for this session yet.
+        cx.set_global(LatestTransfer(None));
         cx.set_global(CurrentSession(Some(Session {
             credentials: credentials.clone(),
             client: client.clone(),
@@ -370,6 +409,9 @@ impl MainWindow {
                 Self::update_rows(table, cx, |rows| rows.set_torrents(torrents));
             });
             if transfer.is_some() {
+                if Session::current(cx).is_some_and(|session| session.window == this.window) {
+                    cx.set_global(LatestTransfer(transfer.clone()));
+                }
                 this.transfer = transfer;
             }
             this.status = Status::Ready;
