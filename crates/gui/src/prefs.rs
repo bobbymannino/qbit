@@ -26,6 +26,8 @@ pub struct Prefs {
     pub tray_icon: bool,
     /// The torrent table column the user sorted by, if any.
     pub sort: Option<SavedSort>,
+    /// Whether to notify when a torrent finishes downloading or seeding.
+    pub notify_on_complete: bool,
 }
 
 /// A column the torrent table is sorted by.

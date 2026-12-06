@@ -2,6 +2,8 @@ use gpui_kit::{application, component::init};
 
 use crate::{
     assets::AppAssets,
+    consts::{APP_BUNDLE_ID, APP_TITLE},
+    notifications::Notifications,
     runtime::Tokio,
     tray::Tray,
     update::Updater,
@@ -15,6 +17,7 @@ mod credentials;
 mod details_panel;
 mod format;
 mod hotkeys;
+mod notifications;
 mod prefs;
 mod runtime;
 mod session;
@@ -38,9 +41,12 @@ pub fn run() {
         }
     });
     app.run(|cx| {
+        // Before any window or notification, so Windows attributes them to the app.
+        cx.set_app_identity(APP_BUNDLE_ID, APP_TITLE);
         init(cx);
         hotkeys::init(cx);
         Tray::init(cx);
+        Notifications::init(cx);
 
         if let Err(err) = Tokio::init(cx) {
             eprintln!("Failed to start the async runtime: {err}");

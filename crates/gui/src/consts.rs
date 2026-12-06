@@ -1,6 +1,9 @@
 /// The application ID.
 pub const APP_ID: &str = "qbit";
 
+/// The application's reverse-DNS identifier, as in the macOS bundle's `Info.plist`.
+pub const APP_BUNDLE_ID: &str = "dev.bobman.qbit";
+
 /// The application title.
 pub const APP_TITLE: &str = "qBit";
 

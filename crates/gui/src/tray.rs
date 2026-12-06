@@ -10,6 +10,7 @@ use qbittorrent::{Client, Error, Torrent, TorrentState};
 use crate::{
     credentials::Credentials,
     format::{format_eta, format_rate},
+    notifications::Notifications,
     prefs::Prefs,
     runtime::Tokio,
     session::login,
@@ -176,7 +177,10 @@ impl Tray {
             };
 
             match runtime.spawn(async move { current.torrents().await }).await {
-                Ok(Ok(torrents)) => cx.update(|cx| Self::show(&torrents, cx)),
+                Ok(Ok(torrents)) => cx.update(|cx| {
+                    Self::show(&torrents, cx);
+                    Notifications::observe(&torrents, cx);
+                }),
                 // The session expired; log in again next time round.
                 Ok(Err(Error::NotLoggedIn)) => client = None,
                 Ok(Err(err)) => eprintln!("Couldn't refresh the menu bar icon: {err}"),
