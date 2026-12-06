@@ -62,6 +62,41 @@ pub struct Torrent {
     /// Upload speed limit in bytes per second; `0` or negative means unlimited.
     #[serde(default)]
     pub up_limit: i64,
+    /// The share ratio at which seeding stops, whether set on the torrent or globally;
+    /// negative if there's none.
+    #[serde(default = "no_limit")]
+    pub max_ratio: f64,
+    /// Minutes of seeding after which it stops, whether set on the torrent or globally;
+    /// negative if there's none.
+    #[serde(default = "no_limit_minutes")]
+    pub max_seeding_time: i64,
+    /// Seconds spent seeding, all time.
+    #[serde(default)]
+    pub seeding_time: i64,
+}
+
+/// qBittorrent's "no limit", for torrents from servers that don't send one.
+const fn no_limit() -> f64 {
+    -1.0
+}
+
+/// qBittorrent's "no limit", for torrents from servers that don't send one.
+const fn no_limit_minutes() -> i64 {
+    -1
+}
+
+impl Torrent {
+    /// Whether the torrent has seeded up to its share ratio or seeding time limit.
+    #[must_use]
+    pub fn reached_share_limit(&self) -> bool {
+        let ratio_reached = self.max_ratio >= 0.0 && self.ratio >= self.max_ratio;
+        let time_reached = self.max_seeding_time >= 0
+            && self
+                .max_seeding_time
+                .checked_mul(60)
+                .is_some_and(|limit| self.seeding_time >= limit);
+        ratio_reached || time_reached
+    }
 }
 
 /// A torrent's state, as reported by qBittorrent.
@@ -477,5 +512,45 @@ mod tests {
         assert_eq!(torrent.category, "");
         assert_eq!(torrent.dl_limit, 0);
         assert_eq!(torrent.completion_on, 0);
+        assert!(torrent.max_ratio < 0.0);
+        assert!(torrent.max_seeding_time < 0);
+    }
+
+    fn seeded(ratio: f64, max_ratio: f64, seeding_seconds: i64, max_seeding_time: i64) -> Torrent {
+        serde_json::from_value(json!({
+            "hash": "abc",
+            "name": "Ubuntu",
+            "size": 1024,
+            "progress": 1.0,
+            "state": "stoppedUP",
+            "dlspeed": 0,
+            "upspeed": 0,
+            "eta": 8_640_000,
+            "ratio": ratio,
+            "num_seeds": 0,
+            "num_leechs": 0,
+            "added_on": 1_700_000_000,
+            "max_ratio": max_ratio,
+            "max_seeding_time": max_seeding_time,
+            "seeding_time": seeding_seconds,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reaches_its_share_limit_at_the_ratio_limit() {
+        assert!(seeded(2.0, 2.0, 0, -1).reached_share_limit());
+        assert!(!seeded(1.9, 2.0, 0, -1).reached_share_limit());
+    }
+
+    #[test]
+    fn reaches_its_share_limit_at_the_seeding_time_limit() {
+        assert!(seeded(0.0, -1.0, 3600, 60).reached_share_limit());
+        assert!(!seeded(0.0, -1.0, 3599, 60).reached_share_limit());
+    }
+
+    #[test]
+    fn never_reaches_a_share_limit_it_doesnt_have() {
+        assert!(!seeded(100.0, -1.0, 10_000, -1).reached_share_limit());
     }
 }
