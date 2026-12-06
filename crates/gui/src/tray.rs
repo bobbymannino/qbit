@@ -89,6 +89,10 @@ impl Tray {
     }
 
     /// Count `torrents` in the tray icon, showing it if it's turned on.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(clippy::needless_pass_by_ref_mut, reason = "only macOS has an icon to update")
+    )]
     pub fn show(torrents: &[Torrent], cx: &mut App) {
         if !Self::is_enabled(cx) {
             return;
@@ -242,6 +246,11 @@ impl Tray {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::needless_pass_by_ref_mut,
+        reason = "matches the macOS version, which removes the icon"
+    )]
     const fn hide(&mut self) {}
 }
 
@@ -317,6 +326,8 @@ enum Action {
     Quit,
 }
 
+// Only used by the dropdown, which only macOS has.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Action {
     /// Every action, in the order the dropdown shows them.
     const ALL: [Self; 4] = [Self::Open, Self::Settings, Self::CheckForUpdates, Self::Quit];
@@ -344,6 +355,7 @@ impl Action {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Row {
     /// What identifies this row between refreshes, so only its text needs changing.
     fn key(&self) -> &str {

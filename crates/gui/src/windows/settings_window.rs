@@ -119,6 +119,8 @@ impl SettingsWindow {
 
     /// Open the settings window on the General tab, where updates are checked for, or
     /// bring it forward and switch to that tab if it's already open.
+    // Only the menu bar icon's dropdown, which only macOS has, offers this.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn show_updates(cx: &mut App) {
         Self::show(cx);
         let Some(handle) = Self::handle(cx).and_then(|handle| handle.downcast::<Self>()) else {
