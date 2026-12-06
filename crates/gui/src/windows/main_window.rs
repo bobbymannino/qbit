@@ -256,7 +256,7 @@ impl MainWindow {
             }
         }));
 
-        // Offer to install an update the startup check finds, whether it finished before
+        // Offer to install an update a background check finds, whether it finished before
         // this window opened or finishes later.
         subscriptions.push(cx.observe_global_in::<Updater>(window, |_, window, cx| {
             Self::prompt_for_update(window, cx);
@@ -670,10 +670,10 @@ impl MainWindow {
             .into_any_element()
     }
 
-    /// Ask whether to install the update the startup check found, if the user hasn't
-    /// been asked yet.
+    /// Ask whether to install the update a background check found, if the user hasn't
+    /// been asked about that version yet.
     fn prompt_for_update(window: &mut Window, cx: &mut App) {
-        let Some(release) = Updater::take_startup_prompt(cx) else { return };
+        let Some(release) = Updater::take_prompt(cx) else { return };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let url = release.url.clone();
             alert

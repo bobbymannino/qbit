@@ -80,6 +80,6 @@ pub fn run() {
         .detach();
 
         startup::start(cx);
-        Updater::check_on_startup(cx);
+        Updater::check_in_background(cx);
     });
 }

@@ -9,6 +9,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use gpui_kit::{App, Global, SharedString};
@@ -17,6 +18,9 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use crate::{consts::APP_VERSION, runtime::Tokio};
+
+/// How often to check for an update in the background, after the check at startup.
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_hours(12);
 
 /// The newest published (non-prerelease) release.
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/bobbymannino/qbit/releases/latest";
@@ -61,9 +65,11 @@ struct Asset {
 #[derive(Default)]
 pub struct Updater {
     status: Status,
-    /// Whether to ask the user about an update the startup check finds; cleared once
+    /// Whether to ask the user about an update a background check finds; cleared once
     /// they've been asked, or the check found nothing.
     prompt_pending: bool,
+    /// The version the user was last asked about, so later checks don't ask again.
+    prompted: Option<SharedString>,
 }
 
 impl Global for Updater {}
@@ -77,41 +83,65 @@ impl Updater {
     }
 
     fn set(cx: &mut App, status: Status) {
-        // Only an update found by the startup check is prompted for.
+        let current = cx.try_global::<Self>();
+        // Only an update found by a background check is prompted for.
         let prompt_pending = matches!(status, Status::Checking | Status::Available(_))
-            && cx.try_global::<Self>().is_some_and(|updater| updater.prompt_pending);
-        cx.set_global(Self { status, prompt_pending });
+            && current.is_some_and(|updater| updater.prompt_pending);
+        let prompted = current.and_then(|updater| updater.prompted.clone());
+        cx.set_global(Self {
+            status,
+            prompt_pending,
+            prompted,
+        });
     }
 
-    /// Check for an update when the app starts, so the main window can offer to install it.
+    /// Check for an update now and every [`BACKGROUND_CHECK_INTERVAL`] while the app runs,
+    /// so the main window can offer to install one.
     ///
     /// Development builds can't install updates, so they don't check.
-    pub fn check_on_startup(cx: &mut App) {
+    pub fn check_in_background(cx: &mut App) {
         if cfg!(debug_assertions) {
             return;
         }
-        cx.set_global(Self {
-            status: Self::status(cx),
-            prompt_pending: true,
-        });
+        Self::check_and_prompt(cx);
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(BACKGROUND_CHECK_INTERVAL).await;
+                cx.update(Self::check_and_prompt);
+            }
+        })
+        .detach();
+    }
+
+    /// Check for an update, asking the user about one it finds that they haven't been
+    /// asked about yet.
+    fn check_and_prompt(cx: &mut App) {
+        // Leave a check or install that's already running alone.
+        if matches!(Self::status(cx), Status::Checking | Status::Installing(_)) {
+            return;
+        }
+        let updater = cx.default_global::<Self>();
+        updater.prompt_pending = true;
         Self::check(cx);
     }
 
-    /// The update the startup check found, if the user hasn't been asked about it yet.
+    /// The update a background check found, if the user hasn't been asked about it yet.
     ///
-    /// Taking it means they won't be asked again.
-    pub fn take_startup_prompt(cx: &mut App) -> Option<Release> {
+    /// Taking it means they won't be asked about that version again.
+    pub fn take_prompt(cx: &mut App) -> Option<Release> {
         let updater = cx.try_global::<Self>()?;
         let Status::Available(release) = &updater.status else { return None };
         if !updater.prompt_pending {
             return None;
         }
         let release = release.clone();
+        let asked_before = updater.prompted.as_ref() == Some(&release.version);
         cx.set_global(Self {
             status: Status::Available(release.clone()),
             prompt_pending: false,
+            prompted: Some(release.version.clone()),
         });
-        Some(release)
+        (!asked_before).then_some(release)
     }
 
     /// Ask GitHub for the latest release, unless a check or install is already running.
@@ -423,7 +453,50 @@ fn relaunch(installed: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer, sha256_hex};
+    use gpui_kit::TestAppContext;
+
+    use super::{Release, Status, Updater, is_newer, sha256_hex};
+
+    fn release(version: &str) -> Release {
+        Release {
+            version: version.to_owned().into(),
+            url: "https://example.com".into(),
+            asset: None,
+        }
+    }
+
+    /// As if a background check just found `version`.
+    fn found(cx: &TestAppContext, version: &str) {
+        cx.update(|cx| {
+            cx.default_global::<Updater>().prompt_pending = true;
+            Updater::set(cx, Status::Available(release(version)));
+        });
+    }
+
+    fn take_prompt(cx: &TestAppContext) -> Option<String> {
+        cx.update(|cx| Updater::take_prompt(cx).map(|release| release.version.to_string()))
+    }
+
+    #[gpui_kit::test]
+    fn asks_about_each_version_once(cx: &TestAppContext) {
+        found(cx, "9.0.0");
+        assert_eq!(take_prompt(cx).as_deref(), Some("9.0.0"));
+        assert_eq!(take_prompt(cx), None);
+
+        // A later check finding the same version doesn't ask again…
+        found(cx, "9.0.0");
+        assert_eq!(take_prompt(cx), None);
+
+        // …but one finding a newer version does.
+        found(cx, "9.1.0");
+        assert_eq!(take_prompt(cx).as_deref(), Some("9.1.0"));
+    }
+
+    #[gpui_kit::test]
+    fn doesnt_ask_about_an_update_found_by_hand(cx: &TestAppContext) {
+        cx.update(|cx| Updater::set(cx, Status::Available(release("9.0.0"))));
+        assert_eq!(take_prompt(cx), None);
+    }
 
     #[test]
     fn compares_versions_numerically() {
