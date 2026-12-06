@@ -30,6 +30,7 @@ use crate::{
         AddMagnet, DeleteTorrent, FocusSearch, MAIN_WINDOW, ShowAll, ShowDownloading, ShowSeeding, ShowStopped,
         StartAll, StopAll, ToggleSettings, ToggleTorrent,
     },
+    notifications::Notifications,
     prefs::Prefs,
     runtime::Tokio,
     session::login,
@@ -406,6 +407,7 @@ impl MainWindow {
     ) -> bool {
         this.update(cx, |this, cx| {
             Tray::show(&torrents, cx);
+            Notifications::observe(&torrents, cx);
             this.table.update(cx, |table, cx| {
                 Self::update_rows(table, cx, |rows| rows.set_torrents(torrents));
             });
