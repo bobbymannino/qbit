@@ -86,6 +86,18 @@ impl Notifications {
         });
     }
 
+    /// Whether notifications are turned on.
+    pub fn is_enabled(cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|notifications| notifications.enabled)
+    }
+
+    /// Turn notifications on or off, and remember that for next launch.
+    pub fn set_enabled(enabled: bool, cx: &mut App) {
+        Prefs::update(|prefs| prefs.notify_on_complete = enabled);
+        cx.default_global::<Self>().enabled = enabled;
+    }
+
     /// Note the states of freshly fetched `torrents`, notifying of any that just finished
     /// if notifications are turned on.
     pub fn observe(torrents: &[Torrent], cx: &mut App) {

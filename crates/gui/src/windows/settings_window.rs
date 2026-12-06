@@ -17,6 +17,7 @@ use gpui_kit::{
 
 use crate::{
     consts::{APP_ID, APP_TITLE, APP_VERSION, NEW_ISSUE_URL, RELEASES_URL, REPO_URL},
+    notifications::Notifications,
     runtime::Tokio,
     speed_limits::{Direction, Limits, SpeedLimits},
     tray::Tray,
@@ -185,6 +186,8 @@ impl SettingsWindow {
                 cx.observe_global::<Updater>(|_, cx| cx.notify()),
                 // Redraw when the tray icon is turned on or off.
                 cx.observe_global::<Tray>(|_, cx| cx.notify()),
+                // Redraw when notifications are turned on or off.
+                cx.observe_global::<Notifications>(|_, cx| cx.notify()),
                 // Redraw as the main window fetches the global speed limits.
                 cx.observe_global::<LatestTransfer>(|_, cx| cx.notify()),
                 commit_on_enter_or_leave,
@@ -352,6 +355,35 @@ impl SettingsWindow {
                         .on_change(|checked, _, cx| Tray::set_enabled(*checked, cx)),
                 ),
         )
+    }
+}
+
+impl SettingsWindow {
+    /// A switch for notifying when torrents finish downloading or seeding.
+    fn render_notifications(cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+
+        h_flex()
+            .justify_between()
+            .gap_4()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_sm().font_medium().child("Notifications"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Notify when a torrent finishes downloading, or seeding to its share limit."),
+                    ),
+            )
+            .child(
+                Switch::new("notifications")
+                    .accessibility_label("Notifications")
+                    .checked(Notifications::is_enabled(cx))
+                    .on_change(|checked, _, cx| Notifications::set_enabled(*checked, cx)),
+            )
     }
 }
 
@@ -732,6 +764,7 @@ impl Render for SettingsWindow {
                 .gap_6()
                 .child(Self::render_updates(cx))
                 .children(Self::render_tray(cx))
+                .child(Self::render_notifications(cx))
                 .into_any_element(),
             Category::Transfers => self.render_transfers(window, cx),
             Category::Account => Self::render_account(cx).map_or_else(
