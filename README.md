@@ -111,6 +111,16 @@ On Linux you'll need the Wayland, X11 and fontconfig development packages, and
 on Windows the MSVC build tools; see `.github/workflows/release.yml` for
 details.
 
+## Releasing
+
+Bump the version on `main`, then push the commit and its tag; the tag starts the
+release workflow, which builds every platform and publishes the release.
+
+```sh
+scripts/bump-version.sh patch     # or minor, major, or an exact version like 1.2.3
+git push origin main v1.2.3       # the version it printed
+```
+
 ## Reporting a problem
 
 Found a bug or want a feature? [Open an
