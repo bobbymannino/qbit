@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use gpui_kit::{App, Global, SystemNotification};
 use qbittorrent::{Torrent, TorrentState};
 
-use crate::prefs::Prefs;
+use crate::{prefs::Prefs, tray::Tray};
 
 /// Whether to notify, and each torrent's state when the torrents were last fetched.
 #[derive(Default)]
@@ -78,12 +78,13 @@ const fn is_stopped_complete(state: TorrentState) -> bool {
 }
 
 impl Notifications {
-    /// Load whether notifications are turned on.
+    /// Load whether notifications are turned on, and open the main window when one is clicked.
     pub fn init(cx: &mut App) {
         cx.set_global(Self {
             enabled: Prefs::load().notify_on_complete,
             states: HashMap::new(),
         });
+        cx.on_system_notification_response(|_, cx| Tray::open_main_window(cx));
     }
 
     /// Whether notifications are turned on.
