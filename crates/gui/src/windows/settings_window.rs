@@ -117,6 +117,21 @@ impl SettingsWindow {
         Self::open_or(cx, false);
     }
 
+    /// Open the settings window on the General tab, where updates are checked for, or
+    /// bring it forward and switch to that tab if it's already open.
+    pub fn show_updates(cx: &mut App) {
+        Self::show(cx);
+        let Some(handle) = Self::handle(cx).and_then(|handle| handle.downcast::<Self>()) else {
+            return;
+        };
+        // Deferred like focusing it, in case the window is being updated right now.
+        cx.defer(move |cx| {
+            if let Err(err) = handle.update(cx, |this, _, cx| this.select(Category::General, cx)) {
+                eprintln!("Failed to update the settings window: {err}");
+            }
+        });
+    }
+
     /// Open the settings window; if it's already open, close it when `close` is set,
     /// otherwise focus it.
     fn open_or(cx: &mut App, close: bool) {

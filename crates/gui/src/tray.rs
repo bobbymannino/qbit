@@ -312,13 +312,20 @@ enum Row {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Open,
+    Settings,
+    CheckForUpdates,
     Quit,
 }
 
 impl Action {
+    /// Every action, in the order the dropdown shows them.
+    const ALL: [Self; 4] = [Self::Open, Self::Settings, Self::CheckForUpdates, Self::Quit];
+
     const fn id(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::Settings => "settings",
+            Self::CheckForUpdates => "check-for-updates",
             Self::Quit => "quit",
         }
     }
@@ -326,12 +333,14 @@ impl Action {
     const fn label(self) -> &'static str {
         match self {
             Self::Open => "Open qBit",
+            Self::Settings => "Settings…",
+            Self::CheckForUpdates => "Check for Updates…",
             Self::Quit => "Quit qBit",
         }
     }
 
     fn from_id(id: &str) -> Option<Self> {
-        [Self::Open, Self::Quit].into_iter().find(|action| action.id() == id)
+        Self::ALL.into_iter().find(|action| action.id() == id)
     }
 }
 
@@ -386,7 +395,14 @@ fn rows(torrents: &[Torrent]) -> Vec<Row> {
     if rows.is_empty() {
         rows.push(Row::Heading("Nothing downloading or uploading"));
     }
-    rows.extend([Row::Separator, Row::Action(Action::Open), Row::Action(Action::Quit)]);
+    rows.extend([
+        Row::Separator,
+        Row::Action(Action::Open),
+        Row::Action(Action::Settings),
+        Row::Action(Action::CheckForUpdates),
+        Row::Separator,
+        Row::Action(Action::Quit),
+    ]);
     rows
 }
 
@@ -419,6 +435,7 @@ mod icon {
     };
 
     use super::{Action, Row, Tray};
+    use crate::{update::Updater, windows::SettingsWindow};
 
     /// How often clicks in the dropdown are checked for.
     const MENU_EVENT_INTERVAL: Duration = Duration::from_millis(100);
@@ -434,6 +451,15 @@ mod icon {
                 while let Ok(event) = MenuEvent::receiver().try_recv() {
                     match Action::from_id(event.id().as_ref()) {
                         Some(Action::Open) => cx.update(Tray::open_main_window),
+                        Some(Action::Settings) => cx.update(|cx| {
+                            cx.activate(true);
+                            SettingsWindow::show(cx);
+                        }),
+                        Some(Action::CheckForUpdates) => cx.update(|cx| {
+                            cx.activate(true);
+                            SettingsWindow::show_updates(cx);
+                            Updater::check(cx);
+                        }),
                         Some(Action::Quit) => cx.update(|cx| cx.quit()),
                         None => {}
                     }
@@ -524,7 +550,29 @@ mod icon {
 
 #[cfg(test)]
 mod tests {
-    use super::{Counts, MAX_NAME_CHARS, progress_bar, short_name, title};
+    use super::{Action, Counts, MAX_NAME_CHARS, Row, progress_bar, rows, short_name, title};
+
+    #[test]
+    fn finds_each_action_by_its_id() {
+        for action in Action::ALL {
+            assert_eq!(Action::from_id(action.id()), Some(action));
+        }
+        assert_eq!(Action::from_id("nope"), None);
+    }
+
+    #[test]
+    fn ends_the_dropdown_with_its_actions() {
+        let rows = rows(&[]);
+        let actions: Vec<Action> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Action(action) => Some(*action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, Action::ALL);
+        assert_eq!(rows.last(), Some(&Row::Action(Action::Quit)));
+    }
 
     #[test]
     fn shows_both_directions() {
