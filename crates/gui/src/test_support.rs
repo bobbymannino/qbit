@@ -1,9 +1,14 @@
 //! Helpers for UI tests, which render real views in headless windows.
 
-use std::time::Duration;
+use std::{
+    future::Future as _,
+    pin::pin,
+    task::{self, Poll, Waker},
+    time::Duration,
+};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Point, Render, TestAppContext, Window, WindowBounds,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Point, Render, Task, TestAppContext, Window, WindowBounds,
     WindowOptions, px, size,
 };
 use qbittorrent::{Client, Torrent};
@@ -14,9 +19,9 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 /// Set up the component library, then open a window showing the view `build` makes.
 pub fn open_window<V: Render>(
     cx: &mut TestAppContext,
-    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> (AnyWindowHandle, Entity<V>) {
-    let (window, view) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::component::init(cx);
         let bounds = Bounds {
             origin: Point::default(),
@@ -27,14 +32,25 @@ pub fn open_window<V: Render>(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        let (window, view) = gpui_kit::open_window(options, cx, build).expect("open a test window");
-        (window, view)
+        gpui_kit::open_window(options, cx, build)
     });
+    // The window opens on a later turn of the loop.
+    cx.run_until_parked();
+    let (window, view) = ready(opening).expect("open a test window");
     // Focus only moves (and inputs only notice leaving) in the active window.
     cx.update_window(window, |_, window, _| window.activate_window())
         .expect("activate the test window");
     cx.run_until_parked();
     (window, view)
+}
+
+/// The output of a task that has already run to completion, e.g. after `run_until_parked`.
+fn ready<T: 'static>(task: Task<T>) -> T {
+    let mut task = pin!(task);
+    match task.as_mut().poll(&mut task::Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("the task hasn't finished; run the executor first"),
+    }
 }
 
 /// A Tokio runtime for the requests a view sends.

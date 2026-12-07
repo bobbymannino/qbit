@@ -49,15 +49,14 @@ impl LoginWindow {
     /// - `prefill_is_saved`: whether `prefill` is exactly what's in the keychain.
     /// - `message`: an error to show above the form.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the platform couldn't open the window.
+    /// The returned task resolves once the window is open, or to an error if the platform
+    /// couldn't open it.
     pub fn open(
         cx: &mut App,
         prefill: Option<Credentials>,
         prefill_is_saved: bool,
         message: Option<SharedString>,
-    ) -> Result<AnyWindowHandle> {
+    ) -> Task<Result<AnyWindowHandle>> {
         Self::open_window(cx, move |window, cx| {
             Self::new(window, cx, prefill, prefill_is_saved, message)
         })
@@ -182,17 +181,18 @@ impl LoginWindow {
                 }
             }
 
-            cx.update(|window, cx| match MainWindow::open(cx, credentials, client) {
-                Ok(_) => window.remove_window(),
-                Err(err) => {
-                    this.update(cx, |this, cx| {
+            let Ok(opening) = cx.update(|_, cx| MainWindow::open(cx, credentials, client)) else {
+                return;
+            };
+            match opening.await {
+                Ok(_) => cx.update(|window, _| window.remove_window()).ok(),
+                Err(err) => this
+                    .update(cx, |this, cx| {
                         this.status = Status::Failed(format!("Couldn't open the main window: {err}").into());
                         cx.notify();
                     })
-                    .ok();
-                }
-            })
-            .ok();
+                    .ok(),
+            };
         })
     }
 }

@@ -228,16 +228,21 @@ impl Tray {
 
     /// Open the main window with `client`, or the login window with why there isn't one.
     fn open_with(cx: &mut App, credentials: Credentials, client: Result<Client, String>) {
-        let message = match client {
-            Ok(client) => match MainWindow::open(cx, credentials.clone(), client) {
-                Ok(_) => return,
-                Err(err) => format!("Couldn't open the main window: {err}"),
-            },
-            Err(message) => message,
-        };
-        if let Err(err) = LoginWindow::open(cx, Some(credentials), true, Some(message.into())) {
-            eprintln!("Failed to open the login window: {err}");
-        }
+        let opening = client.map(|client| MainWindow::open(cx, credentials.clone(), client));
+        cx.spawn(async move |cx| {
+            let message = match opening {
+                Ok(opening) => match opening.await {
+                    Ok(_) => return,
+                    Err(err) => format!("Couldn't open the main window: {err}"),
+                },
+                Err(message) => message,
+            };
+            let opening = cx.update(|cx| LoginWindow::open(cx, Some(credentials), true, Some(message.into())));
+            if let Err(err) = opening.await {
+                eprintln!("Failed to open the login window: {err}");
+            }
+        })
+        .detach();
     }
 
     #[cfg(target_os = "macos")]

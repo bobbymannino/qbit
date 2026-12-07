@@ -30,23 +30,26 @@ pub fn start(cx: &mut App) {
             Err(err) => Err(format!("Login task failed: {err}")),
         };
 
-        cx.update(|cx| match result {
-            Ok(client) => {
-                if let Err(err) = MainWindow::open(cx, saved.clone(), client) {
-                    let message = format!("Couldn't open the main window: {err}");
-                    show_login(cx, Some(saved), true, Some(message.into()));
-                }
-            }
-            Err(message) => show_login(cx, Some(saved), true, Some(message.into())),
-        });
+        let message = match result {
+            Ok(client) => match cx.update(|cx| MainWindow::open(cx, saved.clone(), client)).await {
+                Ok(_) => return,
+                Err(err) => format!("Couldn't open the main window: {err}"),
+            },
+            Err(message) => message,
+        };
+        cx.update(|cx| show_login(cx, Some(saved), true, Some(message.into())));
     })
     .detach();
 }
 
 /// Show the login form; quit if even that can't open, since there'd be no window at all.
 fn show_login(cx: &mut App, prefill: Option<Credentials>, prefill_is_saved: bool, message: Option<SharedString>) {
-    if let Err(err) = LoginWindow::open(cx, prefill, prefill_is_saved, message) {
-        eprintln!("Failed to open the login window: {err}");
-        cx.quit();
-    }
+    let opening = LoginWindow::open(cx, prefill, prefill_is_saved, message);
+    cx.spawn(async move |cx| {
+        if let Err(err) = opening.await {
+            eprintln!("Failed to open the login window: {err}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }

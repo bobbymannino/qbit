@@ -3,7 +3,8 @@ mod main_window;
 mod settings_window;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Decorations, Render, Result, SharedString, Window, WindowOptions,
+    AnyWindowHandle, App, AppContext as _, Context, Decorations, Render, Result, SharedString, Task, Window,
+    WindowOptions,
     component::{Theme, TitleBar},
     div,
     prelude::*,
@@ -20,20 +21,20 @@ pub trait OpenableWindow: Render + Sized {
     /// Creates a new window with the view `build` returns, opens it, and brings it to the
     /// foreground.
     ///
+    /// The window opens asynchronously, and dropping the task cancels it: await it, or
+    /// detach it if nothing needs the result.
+    ///
     /// # Returns
     ///
-    /// A handle to the open window.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the platform couldn't open the window.
+    /// A task that resolves to a handle to the open window, or an error if the platform
+    /// couldn't open it.
     fn open_window(
         cx: &mut App,
         build: impl FnOnce(&mut Window, &mut Context<Self>) -> Self + 'static,
-    ) -> Result<AnyWindowHandle> {
+    ) -> Task<Result<AnyWindowHandle>> {
         let wo = Self::window_options(cx);
 
-        let (handle, _) = gpui_kit::open_window(wo, cx, |window, cx| {
+        let opening = gpui_kit::open_window(wo, cx, |window, cx| {
             cx.activate(true);
 
             // Switch between Catppuccin Latte and Mocha when the system appearance changes.
@@ -44,8 +45,8 @@ pub trait OpenableWindow: Render + Sized {
                 .detach();
 
             cx.new(|cx| build(window, cx))
-        })?;
-        Ok(handle)
+        });
+        cx.spawn(async move |_| opening.await.map(|(handle, _)| handle))
     }
 }
 

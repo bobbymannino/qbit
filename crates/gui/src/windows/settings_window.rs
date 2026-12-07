@@ -97,6 +97,13 @@ struct ShareRatio {
 #[derive(Default)]
 struct OpenSettings(Option<AnyWindowHandle>);
 
+/// Whether the settings window is being opened, so asking again meanwhile doesn't open
+/// a second one.
+#[derive(Default)]
+struct OpeningSettings(bool);
+
+impl Global for OpeningSettings {}
+
 impl Global for OpenSettings {}
 
 impl SettingsWindow {
@@ -138,10 +145,22 @@ impl SettingsWindow {
     /// otherwise focus it.
     fn open_or(cx: &mut App, close: bool) {
         let Some(handle) = Self::handle(cx) else {
-            match Self::open_window(cx, Self::new) {
-                Ok(handle) => cx.set_global(OpenSettings(Some(handle))),
-                Err(err) => eprintln!("Failed to open the settings window: {err}"),
+            if cx.try_global::<OpeningSettings>().is_some_and(|opening| opening.0) {
+                return;
             }
+            cx.set_global(OpeningSettings(true));
+            let opening = Self::open_window(cx, Self::new);
+            cx.spawn(async move |cx| {
+                let opened = opening.await;
+                cx.update(|cx| {
+                    cx.set_global(OpeningSettings(false));
+                    match opened {
+                        Ok(handle) => cx.set_global(OpenSettings(Some(handle))),
+                        Err(err) => eprintln!("Failed to open the settings window: {err}"),
+                    }
+                });
+            })
+            .detach();
             return;
         };
 

@@ -1120,12 +1120,13 @@ mod ui_tests {
 
     /// Show `torrents` in the table, logged in to `qbittorrent` if given.
     fn open(cx: &mut TestAppContext, torrents: Vec<Torrent>, qbittorrent: Option<&MockQbittorrent>) -> View {
-        open_window(cx, |window, cx| {
+        let client = qbittorrent.map(|qbittorrent| (qbittorrent.client.clone(), qbittorrent.runtime.handle().clone()));
+        open_window(cx, move |window, cx| {
             cx.new(|cx| {
                 let mut rows = TorrentTable::new();
                 rows.set_torrents(torrents);
-                if let Some(qbittorrent) = qbittorrent {
-                    rows.set_client(qbittorrent.client.clone(), qbittorrent.runtime.handle().clone());
+                if let Some((client, runtime)) = client {
+                    rows.set_client(client, runtime);
                 }
                 Host {
                     table: cx.new(|cx| TableState::new(rows, window, cx)),

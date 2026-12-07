@@ -142,17 +142,19 @@ impl Session {
         Tray::clear(cx);
         // Open the login window before closing the main one, so the app doesn't quit
         // for having no windows left.
-        if let Err(err) = LoginWindow::open(cx, Some(prefill), false, None) {
-            eprintln!("Couldn't open the login window: {err}");
-            return;
-        }
-        // Deferred, because this can run while another window (e.g. settings) is being
-        // updated, and the main window can't be updated from inside that.
-        cx.defer(move |cx| {
+        let opening = LoginWindow::open(cx, Some(prefill), false, None);
+        // Closed from a task, which runs outside any other window's update (e.g. settings'),
+        // since the main window can't be updated from inside that.
+        cx.spawn(async move |cx| {
+            if let Err(err) = opening.await {
+                eprintln!("Couldn't open the login window: {err}");
+                return;
+            }
             if let Err(err) = window.update(cx, |_, window, _| window.remove_window()) {
                 eprintln!("Failed to close the main window: {err}");
             }
-        });
+        })
+        .detach();
     }
 }
 
@@ -177,10 +179,9 @@ pub struct MainWindow {
 impl MainWindow {
     /// Open the main window with an already logged-in `client`.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the platform couldn't open the window.
-    pub fn open(cx: &mut App, credentials: Credentials, client: Client) -> Result<AnyWindowHandle> {
+    /// The returned task resolves once the window is open, or to an error if the platform
+    /// couldn't open it.
+    pub fn open(cx: &mut App, credentials: Credentials, client: Client) -> Task<Result<AnyWindowHandle>> {
         Self::open_window(cx, move |window, cx| Self::new(window, cx, credentials, client))
     }
 
