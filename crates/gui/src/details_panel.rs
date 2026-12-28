@@ -224,10 +224,7 @@ const fn percent_f32(percent: f64) -> f32 {
 mod ui_tests {
     use gpui_kit::{
         AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-        Subscription, TestAppContext, Window,
-        component::table::TableState,
-        div,
-        test::{TestQueryExt as _, TestWindowExt as _},
+        Subscription, TestAppContext, Window, component::table::TableState, div, test::TestWindowExt as _,
     };
     use qbittorrent::Torrent;
 
@@ -314,9 +311,12 @@ mod ui_tests {
         with_window(cx, view, |window, _| window.find(id).focused().unwrap_or(false))
     }
 
-    /// Click the element labelled `label`, like a dialog's buttons.
-    fn click_label(window: &mut Window, label: &str, cx: &mut App) {
+    /// Click the open dialog's button labelled `label`.
+    ///
+    /// Only looks in the dialog, as the panel behind it has a "Delete" button too.
+    fn click_dialog_button(window: &mut Window, label: &str, cx: &mut App) {
         let id = window
+            .within("dialog")
             .find_by_label(label)
             .path()
             .last()
@@ -401,7 +401,7 @@ mod ui_tests {
         let view = open(cx, mixed(), Some(&qbittorrent));
 
         with_window(cx, &view, |window, cx| window.click("delete-torrent", cx));
-        with_window(cx, &view, |window, cx| click_label(window, "Delete", cx));
+        with_window(cx, &view, |window, cx| click_dialog_button(window, "Delete", cx));
 
         let request = qbittorrent.wait_for("/api/v2/torrents/delete");
         assert_eq!(String::from_utf8_lossy(&request.body), "hashes=a&deleteFiles=false");
@@ -414,7 +414,7 @@ mod ui_tests {
 
         with_window(cx, &view, |window, cx| window.click("delete-torrent", cx));
         with_window(cx, &view, |window, cx| window.click("delete-files", cx));
-        with_window(cx, &view, |window, cx| click_label(window, "Delete", cx));
+        with_window(cx, &view, |window, cx| click_dialog_button(window, "Delete", cx));
 
         let request = qbittorrent.wait_for("/api/v2/torrents/delete");
         assert_eq!(String::from_utf8_lossy(&request.body), "hashes=a&deleteFiles=true");
@@ -426,7 +426,7 @@ mod ui_tests {
         let view = open(cx, mixed(), Some(&qbittorrent));
 
         with_window(cx, &view, |window, cx| window.click("delete-torrent", cx));
-        with_window(cx, &view, |window, cx| click_label(window, "Cancel", cx));
+        with_window(cx, &view, |window, cx| click_dialog_button(window, "Cancel", cx));
 
         cx.run_until_parked();
         assert_eq!(qbittorrent.requests().len(), 0);
