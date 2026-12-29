@@ -15,6 +15,8 @@ use gpui_kit::{
     px,
 };
 
+use qbittorrent::Client;
+
 use crate::{
     consts::{APP_ID, APP_TITLE, APP_VERSION, NEW_ISSUE_URL, RELEASES_URL, REPO_URL},
     notifications::Notifications,
@@ -25,8 +27,8 @@ use crate::{
     windows::{CurrentSession, LatestTransfer, OpenableWindow, Session, client_title_bar},
 };
 
-/// Width of the share ratio limit input.
-const SHARE_RATIO_INPUT_WIDTH: f32 = 96.0;
+/// Width of the share limit inputs.
+const SHARE_LIMIT_INPUT_WIDTH: f32 = 96.0;
 
 /// Width of the global speed limit inputs, which have room for a `KiB/s` suffix.
 const SPEED_LIMIT_INPUT_WIDTH: f32 = 140.0;
@@ -72,25 +74,167 @@ pub struct SettingsWindow {
     category: Category,
     /// The global download and upload speed limits, as also set from the main window's status bar.
     speed_limits: SpeedLimits,
-    share_ratio: ShareRatio,
+    /// The global share ratio limit.
+    share_ratio: ShareLimitInput,
+    /// The global seeding time limit.
+    seeding_time: ShareLimitInput,
+    /// Tells loads of the share limits apart, so only the latest one (e.g. after logging
+    /// in again) is kept.
+    share_limits_load_id: u64,
     _subscriptions: Vec<Subscription>,
 }
 
-/// The global share ratio limit, as set in qBittorrent.
-struct ShareRatio {
+/// Which of qBittorrent's global share limits, at which torrents stop seeding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareLimitKind {
+    Ratio,
+    SeedingTime,
+}
+
+impl ShareLimitKind {
+    const fn input_id(self) -> &'static str {
+        match self {
+            Self::Ratio => "share-ratio-limit",
+            Self::SeedingTime => "seeding-time-limit",
+        }
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Ratio => "Share ratio limit",
+            Self::SeedingTime => "Seeding time limit",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Ratio => "Stop seeding torrents once they've uploaded this many times their size.",
+            Self::SeedingTime => {
+                "Stop seeding torrents after this many seconds. qBittorrent counts in minutes, so it's rounded up to one."
+            }
+        }
+    }
+
+    /// Whether `text` could be (the start of) this limit.
+    fn is_partial(self, text: &str) -> bool {
+        match self {
+            Self::Ratio => is_partial_ratio(text),
+            Self::SeedingTime => text.chars().all(|c| c.is_ascii_digit()),
+        }
+    }
+
+    /// The limit typed as `text`; anything that isn't one is an error.
+    fn parse(self, text: &str) -> Result<ShareLimit, ()> {
+        match self {
+            Self::Ratio => parse_ratio(text).map(ShareLimit::Ratio),
+            Self::SeedingTime => parse_seconds(text).map(ShareLimit::SeedingTime),
+        }
+    }
+}
+
+/// A global share limit, as qBittorrent keeps it; `None` for no limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShareLimit {
+    Ratio(Option<f64>),
+    /// In minutes.
+    SeedingTime(Option<u64>),
+}
+
+impl ShareLimit {
+    /// This limit as shown in its input; empty for none.
+    fn format(self) -> String {
+        match self {
+            Self::Ratio(limit) => format_ratio(limit),
+            Self::SeedingTime(limit) => format_seconds(limit),
+        }
+    }
+
+    /// Set this limit in qBittorrent.
+    async fn send(self, client: &Client) -> Result<(), qbittorrent::Error> {
+        match self {
+            Self::Ratio(limit) => client.set_share_ratio_limit(limit).await,
+            Self::SeedingTime(limit) => client.set_seeding_time_limit(limit).await,
+        }
+    }
+}
+
+/// An input for a global share limit, as set in qBittorrent.
+struct ShareLimitInput {
+    kind: ShareLimitKind,
     input: Entity<InputState>,
-    /// Whether `current` has been loaded from qBittorrent.
-    loaded: bool,
-    /// The limit qBittorrent last reported; `None` for no limit.
-    current: Option<f64>,
+    /// The limit qBittorrent last reported; `None` until it's loaded.
+    current: Option<ShareLimit>,
     /// Whether the input should be filled in from `current` on the next render.
     refill: bool,
     /// Whether a new limit is being sent.
     sending: bool,
     /// What went wrong loading or saving the limit, if anything.
     error: Option<SharedString>,
-    /// Tells loads apart, so only the latest one (e.g. after logging in again) is kept.
-    load_id: u64,
+}
+
+impl ShareLimitInput {
+    fn new(kind: ShareLimitKind, window: &mut Window, cx: &mut App) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Unlimited")
+                .validate(move |text, _| kind.is_partial(text))
+        });
+        Self {
+            kind,
+            input,
+            current: None,
+            refill: false,
+            sending: false,
+            error: None,
+        }
+    }
+
+    /// Take what loading the limit resulted in.
+    fn finish_loading(&mut self, loaded: Result<ShareLimit, SharedString>) {
+        match loaded {
+            Ok(limit) => {
+                self.current = Some(limit);
+                self.refill = true;
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// The input with its title and description, or what went wrong.
+    fn render(&mut self, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+        if self.refill
+            && let Some(current) = self.current
+        {
+            self.refill = false;
+            self.input
+                .update(cx, |input, cx| input.set_value(current.format(), window, cx));
+        }
+
+        let theme = cx.theme();
+        let (message, color) = self.error.as_ref().map_or_else(
+            || (self.kind.description().into(), theme.muted_foreground),
+            |error| (error.clone(), theme.danger),
+        );
+
+        h_flex()
+            .justify_between()
+            .gap_4()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_sm().font_medium().child(self.kind.title()))
+                    .child(div().text_sm().text_color(color).child(message)),
+            )
+            .child(
+                div().flex_none().w(px(SHARE_LIMIT_INPUT_WIDTH)).child(
+                    Input::new(&self.input)
+                        .id(self.kind.input_id())
+                        .small()
+                        .disabled(self.current.is_none() || self.sending),
+                ),
+            )
+    }
 }
 
 /// The open settings window, if any, so there's only ever one.
@@ -181,15 +325,15 @@ impl SettingsWindow {
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Unlimited")
-                .validate(|text, _| is_partial_ratio(text))
-        });
-        let commit_on_enter_or_leave = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.commit_share_ratio(cx);
-            }
+        let share_ratio = ShareLimitInput::new(ShareLimitKind::Ratio, window, cx);
+        let seeding_time = ShareLimitInput::new(ShareLimitKind::SeedingTime, window, cx);
+        let commit_share_limits = [&share_ratio, &seeding_time].map(|limit| {
+            let kind = limit.kind;
+            cx.subscribe_in(&limit.input, window, move |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_share_limit(kind, cx);
+                }
+            })
         });
 
         let speed_limits = SpeedLimits::new(window, cx);
@@ -200,22 +344,16 @@ impl SettingsWindow {
         let mut this = Self {
             category: Category::default(),
             speed_limits,
-            share_ratio: ShareRatio {
-                input,
-                loaded: false,
-                current: None,
-                refill: false,
-                sending: false,
-                error: None,
-                load_id: 0,
-            },
+            share_ratio,
+            seeding_time,
+            share_limits_load_id: 0,
             _subscriptions: [
                 // Forget this window in `OpenSettings` once it's gone.
                 cx.on_release(|_, cx| cx.set_global(OpenSettings(None))),
                 // Redraw when logging in or out, so the account section follows, and
-                // load the share ratio limit of whoever is logged in now.
+                // load the share limits of whoever is logged in now.
                 cx.observe_global::<CurrentSession>(|this, cx| {
-                    this.load_share_ratio(cx);
+                    this.load_share_limits(cx);
                     cx.notify();
                 }),
                 // Redraw as an update check or install goes on.
@@ -226,13 +364,13 @@ impl SettingsWindow {
                 cx.observe_global::<Notifications>(|_, cx| cx.notify()),
                 // Redraw as the main window fetches the global speed limits.
                 cx.observe_global::<LatestTransfer>(|_, cx| cx.notify()),
-                commit_on_enter_or_leave,
             ]
             .into_iter()
+            .chain(commit_share_limits)
             .chain(commit_speed_limits)
             .collect(),
         };
-        this.load_share_ratio(cx);
+        this.load_share_limits(cx);
         this
     }
 }
@@ -424,13 +562,21 @@ impl SettingsWindow {
 }
 
 impl SettingsWindow {
-    /// Fetch the logged-in session's share ratio limit; forgets it while nobody is logged in.
-    fn load_share_ratio(&mut self, cx: &Context<Self>) {
-        let share_ratio = &mut self.share_ratio;
-        share_ratio.loaded = false;
-        share_ratio.error = None;
-        share_ratio.load_id = share_ratio.load_id.wrapping_add(1);
-        let id = share_ratio.load_id;
+    const fn share_limit_mut(&mut self, kind: ShareLimitKind) -> &mut ShareLimitInput {
+        match kind {
+            ShareLimitKind::Ratio => &mut self.share_ratio,
+            ShareLimitKind::SeedingTime => &mut self.seeding_time,
+        }
+    }
+
+    /// Fetch the logged-in session's share limits; forgets them while nobody is logged in.
+    fn load_share_limits(&mut self, cx: &Context<Self>) {
+        for limit in [&mut self.share_ratio, &mut self.seeding_time] {
+            limit.current = None;
+            limit.error = None;
+        }
+        self.share_limits_load_id = self.share_limits_load_id.wrapping_add(1);
+        let id = self.share_limits_load_id;
         let (Some(session), Some(runtime)) = (Session::current(cx), Tokio::handle(cx)) else {
             return;
         };
@@ -439,26 +585,25 @@ impl SettingsWindow {
         let request = runtime.spawn(async move { client.preferences().await });
         cx.spawn(async move |this, cx| {
             let loaded = match request.await {
-                Ok(Ok(prefs)) => Ok(prefs.share_ratio_limit()),
-                Ok(Err(err)) => Err(format!("Couldn't load the share ratio limit: {err}")),
-                Err(err) => Err(format!("Loading the share ratio limit failed: {err}")),
+                Ok(Ok(prefs)) => Ok(prefs),
+                Ok(Err(err)) => Err(format!("Couldn't load the limit: {err}")),
+                Err(err) => Err(format!("Loading the limit failed: {err}")),
             };
             this.update(cx, |this, cx| {
-                let share_ratio = &mut this.share_ratio;
-                if share_ratio.load_id != id {
+                if this.share_limits_load_id != id {
                     return;
                 }
-                match loaded {
-                    Ok(limit) => {
-                        share_ratio.loaded = true;
-                        share_ratio.current = limit;
-                        share_ratio.refill = true;
-                    }
-                    Err(message) => {
-                        eprintln!("{message}");
-                        share_ratio.error = Some(message.into());
-                    }
-                }
+                let loaded = loaded.map_err(|message| {
+                    eprintln!("{message}");
+                    SharedString::from(message)
+                });
+                let ratio = loaded
+                    .as_ref()
+                    .map(|prefs| ShareLimit::Ratio(prefs.share_ratio_limit()))
+                    .map_err(Clone::clone);
+                this.share_ratio.finish_loading(ratio);
+                this.seeding_time
+                    .finish_loading(loaded.map(|prefs| ShareLimit::SeedingTime(prefs.seeding_time_limit())));
                 cx.notify();
             })
             .ok();
@@ -466,96 +611,55 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// Send the typed share ratio limit to qBittorrent, if it's valid and has changed.
-    fn commit_share_ratio(&mut self, cx: &mut Context<Self>) {
-        let share_ratio = &mut self.share_ratio;
-        if !share_ratio.loaded || share_ratio.sending {
-            return;
-        }
-        let text = share_ratio.input.read(cx).value();
-        let Ok(limit) = parse_ratio(text.trim()) else {
-            // Put back what qBittorrent has, e.g. after typing just ".".
-            share_ratio.refill = true;
-            cx.notify();
+    /// Send the typed `kind` of share limit to qBittorrent, if it's valid and has changed.
+    fn commit_share_limit(&mut self, kind: ShareLimitKind, cx: &mut Context<Self>) {
+        let share_limit = self.share_limit_mut(kind);
+        let Some(current) = share_limit.current.filter(|_| !share_limit.sending) else {
             return;
         };
-        if format_ratio(limit) == format_ratio(share_ratio.current) {
-            return;
-        }
+        let text = share_limit.input.read(cx).value();
+        let limit = match kind.parse(text.trim()) {
+            Ok(limit) if limit.format() != current.format() => limit,
+            // Put back what qBittorrent has, e.g. after typing just ".", or seconds that
+            // round up to the same minute.
+            _ => {
+                share_limit.refill = true;
+                cx.notify();
+                return;
+            }
+        };
         let (Some(session), Some(runtime)) = (Session::current(cx), Tokio::handle(cx)) else {
             return;
         };
 
         let client = session.client().clone();
-        let request = runtime.spawn(async move { client.set_share_ratio_limit(limit).await });
-        share_ratio.sending = true;
-        share_ratio.error = None;
+        let request = runtime.spawn(async move { limit.send(&client).await });
+        share_limit.sending = true;
+        share_limit.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let sent = match request.await {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => Err(format!("Couldn't save the share ratio limit: {err}")),
-                Err(err) => Err(format!("Saving the share ratio limit failed: {err}")),
+                Ok(Err(err)) => Err(format!("Couldn't save the limit: {err}")),
+                Err(err) => Err(format!("Saving the limit failed: {err}")),
             };
             this.update(cx, |this, cx| {
-                let share_ratio = &mut this.share_ratio;
-                share_ratio.sending = false;
+                let share_limit = this.share_limit_mut(kind);
+                share_limit.sending = false;
                 match sent {
-                    Ok(()) => share_ratio.current = limit,
+                    Ok(()) => share_limit.current = Some(limit),
                     Err(message) => {
                         eprintln!("{message}");
-                        share_ratio.error = Some(message.into());
+                        share_limit.error = Some(message.into());
                     }
                 }
                 // Show the limit as saved, or put the old one back if it wasn't.
-                share_ratio.refill = true;
+                share_limit.refill = true;
                 cx.notify();
             })
             .ok();
         })
         .detach();
-    }
-
-    /// An input for the global share ratio limit.
-    fn render_share_ratio(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
-        let share_ratio = &mut self.share_ratio;
-        if share_ratio.refill && share_ratio.loaded {
-            share_ratio.refill = false;
-            let shown = format_ratio(share_ratio.current);
-            share_ratio
-                .input
-                .update(cx, |input, cx| input.set_value(shown, window, cx));
-        }
-
-        let theme = cx.theme();
-        let (message, color) = share_ratio.error.as_ref().map_or_else(
-            || {
-                (
-                    "Stop seeding torrents once they've uploaded this many times their size.".into(),
-                    theme.muted_foreground,
-                )
-            },
-            |error| (error.clone(), theme.danger),
-        );
-
-        h_flex()
-            .justify_between()
-            .gap_4()
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .gap_1()
-                    .child(div().text_sm().font_medium().child("Share ratio limit"))
-                    .child(div().text_sm().text_color(color).child(message)),
-            )
-            .child(
-                div().flex_none().w(px(SHARE_RATIO_INPUT_WIDTH)).child(
-                    Input::new(&share_ratio.input)
-                        .small()
-                        .disabled(!share_ratio.loaded || share_ratio.sending),
-                ),
-            )
-            .into_any_element()
     }
 }
 
@@ -648,7 +752,7 @@ impl SettingsWindow {
             .child(row(Direction::Upload))
     }
 
-    /// Speed and share ratio limits; a note while nobody is logged in.
+    /// Speed and share limits; a note while nobody is logged in.
     fn render_transfers(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
         if Session::current(cx).is_none() {
             return Self::render_note("Log in to change transfer settings.", cx);
@@ -656,7 +760,8 @@ impl SettingsWindow {
         v_flex()
             .gap_6()
             .child(self.render_speed_limits(window, cx))
-            .child(self.render_share_ratio(window, cx))
+            .child(self.share_ratio.render(window, cx))
+            .child(self.seeding_time.render(window, cx))
             .into_any_element()
     }
 }
@@ -683,6 +788,22 @@ fn format_ratio(limit: Option<f64>) -> String {
         let text = format!("{ratio:.2}");
         text.trim_end_matches('0').trim_end_matches('.').to_owned()
     })
+}
+
+/// A typed seeding time limit in seconds, as the minutes qBittorrent keeps, rounded up so
+/// a short limit doesn't become 0; empty is no limit, and anything else is an error.
+fn parse_seconds(text: &str) -> Result<Option<u64>, ()> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<u64>()
+        .map(|seconds| Some(seconds.div_ceil(60)))
+        .map_err(|_| ())
+}
+
+/// A seeding time limit in minutes as shown in the input, in seconds; empty for none.
+fn format_seconds(minutes: Option<u64>) -> String {
+    minutes.map_or_else(String::new, |minutes| minutes.saturating_mul(60).to_string())
 }
 
 impl SettingsWindow {
@@ -721,7 +842,7 @@ impl SettingsWindow {
 }
 
 impl SettingsWindow {
-    /// Show `category`'s tab, first saving a share ratio limit typed in the one being left.
+    /// Show `category`'s tab, first saving the limits typed in the one being left.
     fn select(&mut self, category: Category, cx: &mut Context<Self>) {
         if self.category == category {
             return;
@@ -729,7 +850,8 @@ impl SettingsWindow {
         if self.category == Category::Transfers {
             self.commit_speed_limit(Direction::Download, cx);
             self.commit_speed_limit(Direction::Upload, cx);
-            self.commit_share_ratio(cx);
+            self.commit_share_limit(ShareLimitKind::Ratio, cx);
+            self.commit_share_limit(ShareLimitKind::SeedingTime, cx);
         }
         self.category = category;
         cx.notify();
@@ -832,7 +954,7 @@ impl Render for SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_ratio, is_partial_ratio, parse_ratio};
+    use super::{format_ratio, format_seconds, is_partial_ratio, parse_ratio, parse_seconds};
 
     #[test]
     fn accepts_digits_and_one_dot_while_typing() {
@@ -872,6 +994,24 @@ mod tests {
         assert_eq!(format_ratio(Some(1.5)), "1.5");
         assert_eq!(format_ratio(Some(0.0)), "0");
         assert_eq!(format_ratio(Some(1.234)), "1.23");
+    }
+
+    #[test]
+    fn parses_seconds_as_minutes_rounded_up() {
+        assert_eq!(parse_seconds(""), Ok(None));
+        assert_eq!(parse_seconds("0"), Ok(Some(0)));
+        assert_eq!(parse_seconds("1"), Ok(Some(1)));
+        assert_eq!(parse_seconds("60"), Ok(Some(1)));
+        assert_eq!(parse_seconds("61"), Ok(Some(2)));
+        assert_eq!(parse_seconds("-1"), Err(()));
+        assert_eq!(parse_seconds(&"9".repeat(40)), Err(()));
+    }
+
+    #[test]
+    fn formats_minutes_as_seconds() {
+        assert_eq!(format_seconds(None), "");
+        assert_eq!(format_seconds(Some(0)), "0");
+        assert_eq!(format_seconds(Some(90)), "5400");
     }
 }
 

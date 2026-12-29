@@ -15,6 +15,13 @@ pub struct Preferences {
     /// The global share ratio limit; only applies while `max_ratio_enabled` is set.
     #[serde(default)]
     pub max_ratio: f64,
+    /// Whether torrents stop seeding after [`Preferences::max_seeding_time`].
+    #[serde(default)]
+    pub max_seeding_time_enabled: bool,
+    /// The global seeding time limit in minutes; only applies while
+    /// `max_seeding_time_enabled` is set.
+    #[serde(default)]
+    pub max_seeding_time: i64,
 }
 
 impl Preferences {
@@ -22,6 +29,14 @@ impl Preferences {
     #[must_use]
     pub fn share_ratio_limit(&self) -> Option<f64> {
         (self.max_ratio_enabled && self.max_ratio >= 0.0).then_some(self.max_ratio)
+    }
+
+    /// The global seeding time limit in minutes, or `None` if there isn't one.
+    #[must_use]
+    pub fn seeding_time_limit(&self) -> Option<u64> {
+        u64::try_from(self.max_seeding_time)
+            .ok()
+            .filter(|_| self.max_seeding_time_enabled)
     }
 }
 
@@ -62,6 +77,27 @@ impl Client {
         let prefs = limit.map_or_else(
             || json!({ "max_ratio_enabled": false }),
             |ratio| json!({ "max_ratio_enabled": true, "max_ratio": ratio }),
+        );
+        self.set_preferences(&prefs).await
+    }
+
+    /// Stop seeding every torrent once it has seeded for `minutes`; `None` removes the
+    /// limit. What happens at the limit (stop, remove, …) is left as configured.
+    ///
+    /// qBittorrent reads the limit as a 32-bit integer, so longer ones are capped to that.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotLoggedIn`] if there is no valid session.
+    /// - [`Error::UnexpectedStatus`] for any other non-success response.
+    /// - [`Error::Http`] if the request fails.
+    pub async fn set_seeding_time_limit(&self, minutes: Option<u64>) -> Result<(), Error> {
+        let prefs = minutes.map_or_else(
+            || json!({ "max_seeding_time_enabled": false }),
+            |minutes| {
+                let minutes = i32::try_from(minutes).unwrap_or(i32::MAX);
+                json!({ "max_seeding_time_enabled": true, "max_seeding_time": minutes })
+            },
         );
         self.set_preferences(&prefs).await
     }

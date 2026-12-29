@@ -381,6 +381,55 @@ async fn sets_and_removes_the_share_ratio_limit() {
 }
 
 #[tokio::test]
+async fn reads_the_seeding_time_limit_from_the_preferences() {
+    for (enabled, minutes, expected) in [(true, 90, Some(90)), (false, 90, None), (true, -1, None)] {
+        let (server, client) = setup().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/preferences"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "max_seeding_time_enabled": enabled,
+                "max_seeding_time": minutes,
+            })))
+            .mount(&server)
+            .await;
+
+        assert_eq!(client.preferences().await.unwrap().seeding_time_limit(), expected);
+    }
+}
+
+#[tokio::test]
+async fn sets_and_removes_the_seeding_time_limit() {
+    let (server, client) = setup().await;
+    // The second is capped to what fits in qBittorrent's 32-bit setting.
+    for minutes in ["90", "2147483647"] {
+        Mock::given(method("POST"))
+            .and(path("/api/v2/app/setPreferences"))
+            .and(body_string_contains(form_encode(r#""max_seeding_time_enabled":true"#)))
+            .and(body_string_contains(form_encode(&format!(
+                r#""max_seeding_time":{minutes}"#
+            ))))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v2/app/setPreferences"))
+        .and(body_string(format!(
+            "json={}",
+            form_encode(r#"{"max_seeding_time_enabled":false}"#)
+        )))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client.set_seeding_time_limit(Some(90)).await.unwrap();
+    client.set_seeding_time_limit(Some(u64::MAX)).await.unwrap();
+    client.set_seeding_time_limit(None).await.unwrap();
+}
+
+#[tokio::test]
 async fn reports_an_expired_session_when_setting_preferences() {
     let (server, client) = setup().await;
     expect(&server, "POST", "/api/v2/app/setPreferences", 403).await;
